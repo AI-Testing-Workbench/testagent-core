@@ -43,6 +43,7 @@ import { Permission } from "@/permission"
 // testagent_change start - YOLO 模式
 import { Yolo } from "@/testagent/yolo"
 import { YoloPrompt } from "@/testagent/yolo-prompt"
+import { QuestionPolicy } from "@/testagent/question-policy" // testagent_change - 无人值守问答策略
 import { Duration } from "effect"
 
 // YOLO 错误自动续跑：仅瞬态 API/未知流错误可恢复，≤3 次、2s 起指数退避；
@@ -453,6 +454,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         modelID: ModelID.make(input.model.api.id),
         providerID: input.model.providerID,
         agent: input.agent,
+        // testagent_change start - 该会话有应答策略时，question 工具换成自动应答版
+        unattended: QuestionPolicy.get(input.session.id) !== undefined,
+        // testagent_change end
       })) {
         const schema = ProviderTransform.schema(input.model, EffectZod.toJsonSchema(item.parameters))
         tools[item.id] = tool({
