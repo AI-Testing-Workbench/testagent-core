@@ -99,8 +99,6 @@ interface ProcessorContext extends Input {
   tokenEstimates?: { system: number; messages: number; tools: number }
   streamStartTime?: number // testagent_change
   emitted: boolean // testagent_change - 本轮是否已流出可见输出（文本/推理/工具入参）
-  llmAccumulated: number // testagent_change - 累积的纯LLM时间（不含工具执行）
-  llmPausedAt?: number // testagent_change - LLM计时暂停的时间点（工具开始执行时）
   needsRecovery: boolean // testagent_change - 检测到异常终止，需要自动恢复
 }
 
@@ -168,8 +166,6 @@ export const layer: Layer.Layer<
         currentText: undefined,
         reasoningMap: {},
         emitted: false, // testagent_change
-        llmAccumulated: 0, // testagent_change - 初始化累积LLM时间
-        llmPausedAt: undefined, // testagent_change - 初始化暂停时间点
         needsRecovery: false, // testagent_change - 初始化恢复标记
       }
       let aborted = false
@@ -424,13 +420,6 @@ export const layer: Layer.Layer<
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.toolName}`)
             }
-            // testagent_change start - 工具开始执行时暂停LLM计时
-            if (ctx.streamStartTime && !ctx.llmPausedAt) {
-              const now = Date.now()
-              ctx.llmAccumulated += now - ctx.streamStartTime
-              ctx.llmPausedAt = now
-            }
-            // testagent_change end
             const toolCall = yield* readToolCall(value.toolCallId)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             EventV2.run(SessionEvent.Tool.Called.Sync, {
@@ -487,12 +476,6 @@ export const layer: Layer.Layer<
           }
 
           case "tool-result": {
-            // testagent_change start - 工具完成时恢复LLM计时
-            if (ctx.llmPausedAt) {
-              ctx.streamStartTime = Date.now()
-              ctx.llmPausedAt = undefined
-            }
-            // testagent_change end
             const toolCall = yield* readToolCall(value.toolCallId)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             EventV2.run(SessionEvent.Tool.Success.Sync, {
@@ -521,12 +504,6 @@ export const layer: Layer.Layer<
           }
 
           case "tool-error": {
-            // testagent_change start - 工具失败时恢复LLM计时
-            if (ctx.llmPausedAt) {
-              ctx.streamStartTime = Date.now()
-              ctx.llmPausedAt = undefined
-            }
-            // testagent_change end
             const toolCall = yield* readToolCall(value.toolCallId)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             EventV2.run(SessionEvent.Tool.Failed.Sync, {
@@ -1071,20 +1048,15 @@ export const layer: Layer.Layer<
               Stream.runDrain,
             )
 
-            // testagent_change start - Log stream completion and record pure LLM time
+            // testagent_change start - Log stream completion
             const totalElapsed = Date.now() - ctx.streamStartTime!
-            // 计算纯LLM时间：累积时间 + 当前未暂停的时间段
-            const pureLlmTime = ctx.llmPausedAt 
-              ? ctx.llmAccumulated  // 如果当前是暂停状态，只用累积时间
-              : ctx.llmAccumulated + totalElapsed  // 如果当前未暂停，加上当前段
             slog.info("✅ Stream completed", {
               totalEvents: eventCount,
               totalElapsed: `${totalElapsed}ms`,
-              pureLlmTime: `${pureLlmTime}ms`,
               avgEventTime: eventCount > 0 ? `${(totalElapsed / eventCount).toFixed(2)}ms` : "N/A",
             })
-            // Record pure LLM stream duration on assistant message (excluding tool execution time)
-            ctx.assistantMessage.time.llm = pureLlmTime
+            // Record LLM stream duration on assistant message
+            ctx.assistantMessage.time.llm = totalElapsed
             yield* session.updateMessage(ctx.assistantMessage)
             // Report LLM duration metric
             yield* Metric.update(
@@ -1094,7 +1066,7 @@ export const layer: Layer.Layer<
                 providerID: streamInput.model.providerID,
                 messageID: ctx.assistantMessage.id,
               }),
-              pureLlmTime / 1000,
+              totalElapsed / 1000,
             )
             if (ttftValue != null) {
               yield* Metric.update(
@@ -1120,10 +1092,7 @@ export const layer: Layer.Layer<
                 aborted = true
                 // testagent_change start - record partial LLM duration on interrupt
                 const partialElapsed = Date.now() - ctx.streamStartTime!
-                const pureLlmTime = ctx.llmPausedAt 
-                  ? ctx.llmAccumulated  // 如果当前是暂停状态，只用累积时间
-                  : ctx.llmAccumulated + partialElapsed  // 如果当前未暂停，加上当前段
-                ctx.assistantMessage.time.llm = pureLlmTime
+                ctx.assistantMessage.time.llm = partialElapsed
                 yield* session.updateMessage(ctx.assistantMessage)
                 // testagent_change end
                 if (!ctx.assistantMessage.error) {
