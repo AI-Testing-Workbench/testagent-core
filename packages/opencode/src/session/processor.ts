@@ -43,6 +43,7 @@ import {
   modelOutputAbnormal, // testagent_change
   modelColonTerminated, // testagent_change
   modelAbnormalRecovery, // testagent_change
+  modelInvalidJsonHint, // testagent_change
 } from "@opencode-ai/core/effect/observability" // testagent_change
 
 const DOOM_LOOP_THRESHOLD = 3
@@ -98,6 +99,8 @@ interface ProcessorContext extends Input {
   tokenEstimates?: { system: number; messages: number; tools: number }
   streamStartTime?: number // testagent_change
   emitted: boolean // testagent_change - 本轮是否已流出可见输出（文本/推理/工具入参）
+  llmAccumulated: number // testagent_change - 累积的纯LLM时间（不含工具执行）
+  llmPausedAt?: number // testagent_change - LLM计时暂停的时间点（工具开始执行时）
   needsRecovery: boolean // testagent_change - 检测到异常终止，需要自动恢复
 }
 
@@ -165,6 +168,8 @@ export const layer: Layer.Layer<
         currentText: undefined,
         reasoningMap: {},
         emitted: false, // testagent_change
+        llmAccumulated: 0, // testagent_change - 初始化累积LLM时间
+        llmPausedAt: undefined, // testagent_change - 初始化暂停时间点
         needsRecovery: false, // testagent_change - 初始化恢复标记
       }
       let aborted = false
@@ -419,6 +424,13 @@ export const layer: Layer.Layer<
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.toolName}`)
             }
+            // testagent_change start - 工具开始执行时暂停LLM计时
+            if (ctx.streamStartTime && !ctx.llmPausedAt) {
+              const now = Date.now()
+              ctx.llmAccumulated += now - ctx.streamStartTime
+              ctx.llmPausedAt = now
+            }
+            // testagent_change end
             const toolCall = yield* readToolCall(value.toolCallId)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             EventV2.run(SessionEvent.Tool.Called.Sync, {
@@ -475,6 +487,12 @@ export const layer: Layer.Layer<
           }
 
           case "tool-result": {
+            // testagent_change start - 工具完成时恢复LLM计时
+            if (ctx.llmPausedAt) {
+              ctx.streamStartTime = Date.now()
+              ctx.llmPausedAt = undefined
+            }
+            // testagent_change end
             const toolCall = yield* readToolCall(value.toolCallId)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             EventV2.run(SessionEvent.Tool.Success.Sync, {
@@ -503,6 +521,12 @@ export const layer: Layer.Layer<
           }
 
           case "tool-error": {
+            // testagent_change start - 工具失败时恢复LLM计时
+            if (ctx.llmPausedAt) {
+              ctx.streamStartTime = Date.now()
+              ctx.llmPausedAt = undefined
+            }
+            // testagent_change end
             const toolCall = yield* readToolCall(value.toolCallId)
             // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
             EventV2.run(SessionEvent.Tool.Failed.Sync, {
@@ -584,23 +608,73 @@ export const layer: Layer.Layer<
             
             // testagent_change start - 检测存在 invalid 工具且 finish_reason 为 length 或 stop 的情况
             // 当存在 invalid 工具调用（AI SDK 的 experimental_repairToolCall 将参数验证失败转换为此特殊工具），
-            // 并且 finish_reason 为 "length" 或 "stop" 时，应该停止循环而不是继续，避免无限重试相同的失败调用。
+            // 并且 finish_reason 为 "length" 或 "stop" 时：
+            // - state.input.error 以 "Invalid input for tool ${tool}: JSON parsing failed:" 开头：提示模型后继续
+            //   finish_reason 为 length 或 error 长度 > 2000：内容过长/生成中断
+            //   否则：格式错误或异常中断
+            // - 其它校验失败：停止循环，避免无限重试相同的失败调用
             if (value.finishReason === "length" || value.finishReason === "stop") {
               const parts = MessageV2.parts(ctx.assistantMessage.id)
-              const hasInvalidTools = parts.some(
-                (p) => p.type === "tool" && p.tool === "invalid",
-              )
-              if (hasInvalidTools) {
-                // 记录 invalid tools 检测统计到 metric
+              const invalid = parts.filter((p): p is MessageV2.ToolPart => p.type === "tool" && p.tool === "invalid")
+              if (invalid.length > 0) {
                 yield* Metric.update(Metric.withAttributes(modelOutputAbnormal, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
-                
-                if (!ctx.assistantMessage.error) {
-                  ctx.assistantMessage.error = {
-                    name: "UnknownError" as const,
-                    data: { message: `检测到模型侧输出状态异常【${value.finishReason}】，为防止死循环已自动停止。建议：更换模型进行重试。` },
+                const parsed = invalid.filter((part) => {
+                  const tool = part.state.input.tool
+                  const error = part.state.input.error
+                  return (
+                    typeof tool === "string" &&
+                    typeof error === "string" &&
+                    error.startsWith(`Invalid input for tool ${tool}: JSON parsing failed:`)
+                  )
+                })
+                if (parsed.length === 0) {
+                  if (!ctx.assistantMessage.error) {
+                    ctx.assistantMessage.error = {
+                      name: "UnknownError" as const,
+                      data: { message: `检测到模型侧输出状态异常【${value.finishReason}】，为防止死循环已自动停止。建议：更换模型进行重试。` },
+                    }
                   }
+                  ctx.blocked = true
+                } else {
+                  yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
+                  yield* Effect.forEach(
+                    parsed,
+                    (part) => {
+                      const prev = typeof part.state.input.error === "string" ? part.state.input.error : ""
+                      const hint =
+                        value.finishReason === "length" || prev.length > 2000
+                          ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整，请改变策略进行简化输出或分批生成。"
+                          : "本轮输出的工具调用 JSON 无法解析，可能存在格式错误或生成过程中异常中断。请改变策略请确保所有括号、引号成对闭合；如果内容较长，请简化输出或分批生成。"
+                      const state = part.state
+                      if (state.status === "completed") {
+                        if (state.output.includes(hint)) return Effect.void
+                        return session.updatePart({
+                          ...part,
+                          state: {
+                            ...state,
+                            output: `${state.output}\n${hint}`,
+                            input: {
+                              ...state.input,
+                              error: prev.includes(hint) ? prev : prev ? `${prev}\n${hint}` : hint,
+                            },
+                          },
+                        })
+                      }
+                      if (state.status === "error") {
+                        if (state.error.includes(hint)) return Effect.void
+                        return session.updatePart({
+                          ...part,
+                          state: {
+                            ...state,
+                            error: `${state.error}\n${hint}`,
+                          },
+                        })
+                      }
+                      return Effect.void
+                    },
+                    { discard: true },
+                  )
                 }
-                ctx.blocked = true
               }
             }
             // testagent_change end
@@ -997,15 +1071,20 @@ export const layer: Layer.Layer<
               Stream.runDrain,
             )
 
-            // testagent_change start - Log stream completion
+            // testagent_change start - Log stream completion and record pure LLM time
             const totalElapsed = Date.now() - ctx.streamStartTime!
+            // 计算纯LLM时间：累积时间 + 当前未暂停的时间段
+            const pureLlmTime = ctx.llmPausedAt 
+              ? ctx.llmAccumulated  // 如果当前是暂停状态，只用累积时间
+              : ctx.llmAccumulated + totalElapsed  // 如果当前未暂停，加上当前段
             slog.info("✅ Stream completed", {
               totalEvents: eventCount,
               totalElapsed: `${totalElapsed}ms`,
+              pureLlmTime: `${pureLlmTime}ms`,
               avgEventTime: eventCount > 0 ? `${(totalElapsed / eventCount).toFixed(2)}ms` : "N/A",
             })
-            // Record LLM stream duration on assistant message
-            ctx.assistantMessage.time.llm = totalElapsed
+            // Record pure LLM stream duration on assistant message (excluding tool execution time)
+            ctx.assistantMessage.time.llm = pureLlmTime
             yield* session.updateMessage(ctx.assistantMessage)
             // Report LLM duration metric
             yield* Metric.update(
@@ -1015,7 +1094,7 @@ export const layer: Layer.Layer<
                 providerID: streamInput.model.providerID,
                 messageID: ctx.assistantMessage.id,
               }),
-              totalElapsed / 1000,
+              pureLlmTime / 1000,
             )
             if (ttftValue != null) {
               yield* Metric.update(
@@ -1041,7 +1120,10 @@ export const layer: Layer.Layer<
                 aborted = true
                 // testagent_change start - record partial LLM duration on interrupt
                 const partialElapsed = Date.now() - ctx.streamStartTime!
-                ctx.assistantMessage.time.llm = partialElapsed
+                const pureLlmTime = ctx.llmPausedAt 
+                  ? ctx.llmAccumulated  // 如果当前是暂停状态，只用累积时间
+                  : ctx.llmAccumulated + partialElapsed  // 如果当前未暂停，加上当前段
+                ctx.assistantMessage.time.llm = pureLlmTime
                 yield* session.updateMessage(ctx.assistantMessage)
                 // testagent_change end
                 if (!ctx.assistantMessage.error) {
