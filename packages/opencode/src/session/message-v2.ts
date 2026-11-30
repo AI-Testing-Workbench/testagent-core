@@ -1358,6 +1358,18 @@ export function fromError(
         { cause: e },
       ).toObject()
     //testagent_chang end
+    // testagent_change start - wrapSSE 流式 chunk 超时(provider.ts 的 "SSE read timed out"):
+    // 映射为可读的超时错误并标记可重试,避免落入 UnknownError 显示原始英文
+    case e instanceof Error && e.message === "SSE read timed out":
+      return new APIError(
+        {
+          message: "模型流式响应超时(长时间无数据返回),已自动中断",
+          isRetryable: true,
+          metadata: { type: "SSEChunkTimeout" },
+        },
+        { cause: e },
+      ).toObject()
+    // testagent_change end
     case e instanceof Error && (e as FetchDecompressionError).code === "ZlibError":
       if (ctx.aborted) {
         return new AbortedError({ message: e.message }, { cause: e }).toObject()

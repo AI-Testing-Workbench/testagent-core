@@ -1473,6 +1473,14 @@ const layer: Layer.Layer<
             continue
           }
 
+          // testagent_change start - 流式 chunk 超时未显式配置时,回退全局 chunk_timeout,再兜底 5 分钟。
+          // 网关断流(连接不断开但无数据)时,wrapSSE 会 abort 请求并报错,避免会话无限挂起。
+          provider.options = {
+            ...provider.options,
+            chunkTimeout: provider.options?.chunkTimeout ?? cfg.chunk_timeout ?? 300_000,
+          }
+          // testagent_change end
+
           yield* Effect.logInfo("found", { providerID })
         }
 
