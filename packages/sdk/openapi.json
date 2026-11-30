@@ -1498,6 +1498,61 @@
         ]
       }
     },
+    "/testagent/server/auth": {
+      "get": {
+        "tags": ["testagent"],
+        "operationId": "testagent.server.auth",
+        "parameters": [
+          {
+            "name": "directory",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "workspace",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "服务器认证凭据（未设置密码时 token 为 null）",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "username": {
+                      "type": "string"
+                    },
+                    "token": {
+                      "type": "string"
+                    }
+                  },
+                  "required": ["username", "token"],
+                  "additionalProperties": false,
+                  "description": "服务器认证凭据（未设置密码时 token 为 null）"
+                }
+              }
+            }
+          }
+        },
+        "description": "Returns the username and base64 credential (base64 of `user:password`) that the web UI share link embeds as `?auth_token=`. When no server password is configured the token is null and no auth is required. When a password is configured this route is reachable without credentials from loopback, or from any host when TESTAGENT_SERVER_AUTH_PUBLIC is set.",
+        "summary": "Get server Basic auth credential",
+        "x-codeSamples": [
+          {
+            "lang": "js",
+            "source": "import { createOpencodeClient } from \"@opencode-ai/sdk\n\nconst client = createOpencodeClient()\nawait client.testagent.server.auth({\n  ...\n})"
+          }
+        ]
+      }
+    },
     "/event": {
       "get": {
         "tags": ["event"],
@@ -6987,6 +7042,29 @@
                   "variant": {
                     "type": "string"
                   },
+                  "maxConcurrency": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  },
                   "parts": {
                     "type": "array",
                     "items": {
@@ -8042,6 +8120,29 @@
                   },
                   "variant": {
                     "type": "string"
+                  },
+                  "maxConcurrency": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
                   },
                   "parts": {
                     "type": "array",
@@ -12168,6 +12269,29 @@
           },
           "thinkingEnabled": {
             "type": "boolean"
+          },
+          "maxConcurrency": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity", "-Infinity", "NaN"]
+              }
+            ]
           }
         },
         "required": ["id", "sessionID", "role", "time", "agent", "model"],
@@ -14381,11 +14505,104 @@
             "required": ["success", "failed"],
             "additionalProperties": false
           },
+          "plugin_capabilities": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "spec": {
+                  "type": "string"
+                },
+                "tools": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "id": {
+                        "type": "string"
+                      },
+                      "description": {
+                        "type": "string"
+                      }
+                    },
+                    "required": ["id", "description"],
+                    "additionalProperties": false
+                  }
+                },
+                "skills": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "agents": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "hooks": {
+                  "type": "array",
+                  "items": {
+                    "type": "string"
+                  }
+                },
+                "config_changes": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "path": {
+                        "type": "string"
+                      },
+                      "change": {
+                        "type": "string"
+                      }
+                    },
+                    "required": ["path", "change"],
+                    "additionalProperties": false
+                  }
+                },
+                "calls": {
+                  "type": "object",
+                  "additionalProperties": {
+                    "anyOf": [
+                      {
+                        "type": "number"
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["NaN"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["-Infinity"]
+                      },
+                      {
+                        "type": "string",
+                        "enum": ["Infinity", "-Infinity", "NaN"]
+                      }
+                    ]
+                  }
+                }
+              },
+              "required": ["spec", "tools", "skills", "agents", "hooks", "config_changes", "calls"],
+              "additionalProperties": false
+            }
+          },
           "plugin_debug": {
             "type": "boolean"
           },
           "langfuse": {
             "type": "boolean"
+          },
+          "chunk_timeout": {
+            "type": "integer",
+            "minimum": 0
           },
           "goal": {
             "type": "object",
@@ -16502,6 +16719,106 @@
           }
         },
         "required": ["name", "data"],
+        "additionalProperties": false
+      },
+      "UserMessage1": {
+        "type": "object",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "sessionID": {
+            "type": "string"
+          },
+          "role": {
+            "type": "string",
+            "enum": ["user"]
+          },
+          "time": {
+            "type": "object",
+            "properties": {
+              "created": {
+                "type": "integer",
+                "minimum": 0
+              }
+            },
+            "required": ["created"],
+            "additionalProperties": false
+          },
+          "format": {
+            "$ref": "#/components/schemas/OutputFormat"
+          },
+          "summary": {
+            "type": "object",
+            "properties": {
+              "title": {
+                "type": "string"
+              },
+              "body": {
+                "type": "string"
+              },
+              "diffs": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/components/schemas/SnapshotFileDiff"
+                }
+              }
+            },
+            "required": ["diffs"],
+            "additionalProperties": false
+          },
+          "agent": {
+            "type": "string"
+          },
+          "model": {
+            "type": "object",
+            "properties": {
+              "providerID": {
+                "type": "string"
+              },
+              "modelID": {
+                "type": "string"
+              },
+              "variant": {
+                "type": "string"
+              }
+            },
+            "required": ["providerID", "modelID"],
+            "additionalProperties": false
+          },
+          "system": {
+            "type": "string"
+          },
+          "tools": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "boolean"
+            }
+          },
+          "thinkingEnabled": {
+            "type": "boolean"
+          },
+          "maxConcurrency": {
+            "anyOf": [
+              {
+                "type": "number"
+              },
+              {
+                "type": "string",
+                "enum": ["NaN"]
+              },
+              {
+                "type": "string",
+                "enum": ["Infinity"]
+              },
+              {
+                "type": "string",
+                "enum": ["-Infinity"]
+              }
+            ]
+          }
+        },
+        "required": ["id", "sessionID", "role", "time", "agent", "model"],
         "additionalProperties": false
       },
       "SyncEventMessageUpdated": {

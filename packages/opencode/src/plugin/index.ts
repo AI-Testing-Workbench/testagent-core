@@ -50,6 +50,10 @@ function isMessageSyncEvent(type: string) {
 
 function sendEvent(hooks: Hooks[], event: unknown) {
   for (const hook of hooks) {
+    if (hook["event"]) {
+      const caps = (hook as any)._caps // testagent_change - 统计 event hook 调用次数
+      if (caps) caps.calls.event = (caps.calls.event ?? 0) + 1
+    }
     void hook["event"]?.({ event: event as any })
   }
 }
@@ -135,6 +139,39 @@ function getLegacyPlugins(mod: Record<string, unknown>) {
   return result
 }
 
+// testagent_change start - 插件配置透明化：对 cfg 做两层键快照与差异比较
+type Snap = Map<string, string>
+const derivedKeys = new Set(["plugin_origins", "plugin_status", "plugin_capabilities", "mcp_origins", "mcp_scopes"])
+
+function snapCfg(cfg: Record<string, unknown>): Snap {
+  const snap: Snap = new Map()
+  for (const [key, value] of Object.entries(cfg)) {
+    if (derivedKeys.has(key)) continue
+    if (value && typeof value === "object" && !Array.isArray(value)) {
+      snap.set(key, JSON.stringify(Object.keys(value).sort()))
+      for (const [sub, sv] of Object.entries(value as Record<string, unknown>)) {
+        snap.set(`${key}.${sub}`, JSON.stringify(sv) ?? "undefined")
+      }
+      continue
+    }
+    snap.set(key, JSON.stringify(value) ?? "undefined")
+  }
+  return snap
+}
+
+function diffCfg(before: Snap, after: Snap) {
+  const changes: Array<{ path: string; change: string }> = []
+  for (const key of new Set([...before.keys(), ...after.keys()])) {
+    const b = before.get(key)
+    const a = after.get(key)
+    if (b === undefined) changes.push({ path: key, change: "added" })
+    else if (a === undefined) changes.push({ path: key, change: "removed" })
+    else if (b !== a) changes.push({ path: key, change: "modified" })
+  }
+  return changes
+}
+// testagent_change end
+
 async function applyPlugin(load: PluginLoader.Loaded, input: PluginInput, hooks: Hooks[]) {
   const plugin = readV1Plugin(load.mod, load.spec, "server", "detect")
   if (plugin) {
@@ -177,6 +214,7 @@ export const layer = Layer.effect(
         // testagent_change start - skip all built-in and external plugins when globally disabled
         if (cfg.plugin_enable === false) {
           yield* Effect.logInfo("插件系统已被配置禁用")
+          cfg.plugin_capabilities = [] // testagent_change - 暴露空能力列表，避免前端读到陈旧数据
           return { hooks }
         }
         // testagent_change end
@@ -450,14 +488,45 @@ export const layer = Layer.effect(
         yield* Effect.logInfo("外部插件应用完成", { count: loaded.filter(Boolean).length })
 
         // Notify plugins of current config
-        for (const hook of hooks) {
+        // testagent_change start - 透明化：记录每个插件的完整注入面（tools/skills/agents/hook 拦截/配置改动/运行时调用计数）
+        const skillEntries = () => [...(cfg.skills?.paths ?? []), ...(cfg.skills?.urls ?? [])]
+        const agentKeys = () => [...Object.keys(cfg.agent ?? {}), ...Object.keys(cfg.mode ?? {})]
+        const entries = hooks.map((hook) => ({
+          spec: (hook as any)._spec ?? "unknown",
+          tools: Object.entries(hook.tool ?? {}).map(([id, def]) => ({ id, description: def.description })),
+          skills: [] as string[],
+          agents: [] as string[],
+          hooks: (Object.keys(hook) as string[]).filter(
+            (key) => key !== "_spec" && key !== "tool" && key !== "config" && (hook as any)[key] != null,
+          ),
+          config_changes: [] as Array<{ path: string; change: string }>,
+          calls: {} as Record<string, number>,
+        }))
+        for (const [i, hook] of hooks.entries()) {
+          ;(hook as any)._caps = entries[i] // 运行时计数写入该条目
+          const beforeSkills = new Set(skillEntries())
+          const beforeAgents = new Set(agentKeys())
+          const before = snapCfg(cfg as unknown as Record<string, unknown>)
           yield* Effect.tryPromise({
             try: () => Promise.resolve((hook as any).config?.(cfg)),
             catch: (err) => {
               bridge.fork(Effect.logError("插件配置钩子执行失败", { spec: (hook as any)._spec ?? "unknown", error: err })) // testagent_change
             },
           }).pipe(Effect.ignore)
+          entries[i].skills = skillEntries().filter((item) => !beforeSkills.has(item))
+          entries[i].agents = agentKeys().filter((item) => !beforeAgents.has(item))
+          entries[i].config_changes = diffCfg(before, snapCfg(cfg as unknown as Record<string, unknown>))
         }
+        cfg.plugin_capabilities = entries
+        // 能力数据就绪后再推送一次配置更新事件，确保前端能拿到 plugin_capabilities
+        GlobalBus.emit("event", {
+          directory: ctx.directory,
+          payload: {
+            type: "global.config.updated",
+            properties: { directory: ctx.directory, reason: "plugin-capabilities" },
+          },
+        } satisfies GlobalEvent)
+        // testagent_change end
 
         // Subscribe to bus events, fiber interrupted when scope closes
         // testagent_change start - dedupe message sync events forwarded through GlobalBus fallback
@@ -520,6 +589,8 @@ export const layer = Layer.effect(
       for (const hook of s.hooks) {
         const fn = hook[name] as any
         if (!fn) continue
+        const caps = (hook as any)._caps // testagent_change - 统计各 hook 运行时调用次数
+        if (caps) caps.calls[name] = (caps.calls[name] ?? 0) + 1
         yield* Effect.promise(async () => fn(input, output))
       }
       return output
