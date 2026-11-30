@@ -1488,6 +1488,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         let guard = 0
         // testagent_change - YOLO 错误自动续跑计数（有上限：RESUME_MAX）
         let resume = 0
+        // testagent_change - 避免同一重复输出在注入续跑提示后立即再次触发
+        let duplicatePrompt = ""
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         // testagent_change start - 估算下一次请求将发送的完整上下文（system + messages + tools）
@@ -1583,31 +1585,39 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               const [first, second, third] = fingerprints
               
               // 检查三个指纹是否完全相同
-              if (first === second && second === third && first.length > 0) {
+              if (first === second && second === third && first.length > 0 && first !== duplicatePrompt) {
                 // 记录模型重复输出到 metric
                 yield* Metric.update(Metric.withAttributes(modelDuplicateOutput, { 
                   sessionID, 
                 }), 1)
                 
-                yield* slog.warn("检测到模型连续 3 次返回相同内容，防止死循环自动停止", {
+                yield* slog.warn("检测到模型连续 3 次返回相同内容，注入续跑提示", {
                   step,
                   fingerprint: first.substring(0, 200),
                   assistantIds: recentAssistants.map((m) => m.info.id),
                 })
                 
-                // 在最后一个 assistant message 上设置 error
-                const duplicateMsg = recentAssistants[2] // 第三个（最新的）
-                const error = new NamedError.Unknown({
-                  message: "检测到模型连续 3 次返回完全相同的内容，为防止死循环已自动停止。建议：更换模型进行重试。",
-                })
-                const errorObj = error.toObject()
-                // 更新消息，将 error 设置上去
-                yield* sessions.updateMessage({
-                  ...duplicateMsg.info,
-                  error: errorObj,
-                }) 
-                // 抛出错误停止执行
-                throw error
+                const duplicateMsg = recentAssistants[2]
+                duplicatePrompt = first
+                const notice: MessageV2.User = {
+                  id: MessageID.ascending(),
+                  sessionID,
+                  role: "user",
+                  parentID: duplicateMsg.info.id,
+                  time: { created: Date.now() },
+                  agent: lastUser.agent,
+                  model: lastUser.model,
+                }
+                yield* sessions.updateMessage(notice)
+                yield* sessions.updatePart({
+                  id: PartID.ascending(),
+                  messageID: notice.id,
+                  sessionID,
+                  type: "text",
+                  text: `【循环干预提醒】检测到连续 3 次相同工具调用，入参标准化后完全一致，返回内容无更新，继续重复调用不会产出新数据。
+可选策略：调整查询条件、切换工具、汇总已有信息给出最终答复。`,
+                } satisfies MessageV2.TextPart)
+                continue
               }
             }
           }

@@ -620,8 +620,8 @@ export const layer: Layer.Layer<
                       const prev = typeof part.state.input.error === "string" ? part.state.input.error : ""
                       const hint =
                         value.finishReason === "length" || prev.length > 2000
-                          ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整，请改变策略进行简化输出或分批生成。"
-                          : "本轮输出的工具调用 JSON 无法解析，可能存在格式错误或生成过程中异常中断。请改变策略请确保所有括号、引号成对闭合；如果内容较长，请简化输出或分批生成。"
+                          ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整，请改变策略进行简化输出或分批处理。"
+                          : "本轮输出的工具调用 JSON 无法解析，可能存在格式错误或生成过程中异常中断。请改变策略请确保所有括号、引号成对闭合；如果内容较长，请简化输出或分批处理。"
                       const state = part.state
                       if (state.status === "completed") {
                         if (state.output.includes(hint)) return Effect.void
