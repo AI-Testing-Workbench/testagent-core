@@ -29,9 +29,13 @@ await Log.init({ level: "INFO" })
 // Database migration check
 const xdgData = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
 const dataDir = join(xdgData, "testagent")
-const marker = join(dataDir, "opencode.db")
+// The marker must not be the SQLite database itself: writing an empty file to the
+// database path truncates it to zero bytes and leaves all data in the WAL, which
+// SQLite refuses to replay on a fresh open (e.g. in a copied container).
+const marker = join(dataDir, "json-migration.done")
+const database = Database.Path
 
-if (!existsSync(marker)) {
+if (!existsSync(marker) && !existsSync(database)) {
   const isTTY = process.stderr.isTTY
   process.stderr.write("Performing one-time database migration, may take a few minutes...\n")
   
@@ -91,6 +95,11 @@ console.log(`opencode server listening on http://${server.hostname}:${server.por
 
 const shutdown = async () => {
   await server.stop(true)
+  try {
+    Database.close()
+  } catch (err) {
+    console.error("Database close failed:", err)
+  }
   process.exit(0)
 }
 process.on("SIGINT", shutdown)
