@@ -432,6 +432,9 @@ export const modelColonTerminated = Metric.counter("session.model.colon_terminat
 export const modelAbnormalRecovery = Metric.counter("session.model.abnormal_recovery", { // testagent_change
   description: "Abnormal termination handled by injecting a continuation user message", // testagent_change
 }) // testagent_change
+export const modelInvalidJsonHint = Metric.counter("session.model.invalid_json_hint", { // testagent_change
+  description: "Invalid tool JSON parsing failed (finish_reason length/stop); hint injected so the model can retry", // testagent_change
+}) // testagent_change
 export const grepNoFilesFound = Metric.counter("tool.grep.no_files_found", { // testagent_change
   description: "Grep tool calls that found no matching files", // testagent_change
 }) // testagent_change
