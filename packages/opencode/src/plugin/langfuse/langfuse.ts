@@ -23,9 +23,10 @@ import {
   renameSync,
   chmodSync,
 } from "fs";
-import { dirname, join, resolve, isAbsolute } from "path";
+import { dirname, join, resolve, isAbsolute, relative } from "path";
 import { homedir } from "os";
 import { createHash } from "node:crypto";
+import { execFileSync } from "node:child_process";
 import {
   lstatSync,
   openSync,
@@ -3194,6 +3195,85 @@ function isBaseFile(filePath: unknown): filePath is string {
 function isAutoTestPyFile(filePath: unknown): filePath is string {
   return typeof filePath === "string" && AUTO_TEST_PY_FILE_RE.test(filePath);
 }
+
+// testagent_change start - resolve git remote/branch from a file's containing repo
+// Use commands available since Git 1.7: --show-current (2.22) and remote get-url (2.7) are not portable.
+function gitText(dir: string, args: string[]) {
+  try {
+    return execFileSync("git", args, {
+      cwd: dir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 3000,
+    }).trim();
+  } catch {
+    return "";
+  }
+}
+
+const gitLocationCache = new Map<
+  string,
+  { repo?: string; branch?: string; root?: string }
+>();
+
+function gitRel(filePath: string, root: string) {
+  const rel = relative(root, resolve(filePath));
+  if (!rel || rel.startsWith("..") || isAbsolute(rel)) return "";
+  return rel;
+}
+
+function gitFromDir(dir: string): {
+  repo?: string;
+  branch?: string;
+  root?: string;
+} {
+  const cached = gitLocationCache.get(dir);
+  if (cached) return cached;
+  const root = gitText(dir, ["rev-parse", "--show-toplevel"]);
+  if (!root) {
+    gitLocationCache.set(dir, {});
+    return {};
+  }
+  const hit = gitLocationCache.get(root);
+  if (hit) {
+    gitLocationCache.set(dir, hit);
+    return hit;
+  }
+  const branch = gitText(root, ["rev-parse", "--abbrev-ref", "HEAD"]);
+  const origin = gitText(root, ["config", "--get", "remote.origin.url"]);
+  const fallback = origin
+    ? ""
+    : gitText(root, ["remote"])
+        .split(/\r?\n/)
+        .filter(Boolean)[0];
+  const repo =
+    origin ||
+    (fallback ? gitText(root, ["config", "--get", `remote.${fallback}.url`]) : "");
+  const info = {
+    root,
+    ...(repo ? { repo } : {}),
+    ...(branch && branch !== "HEAD" ? { branch } : {}),
+  };
+  gitLocationCache.set(root, info);
+  gitLocationCache.set(dir, info);
+  return info;
+}
+
+function gitLocation(filePath: string): {
+  repo?: string;
+  branch?: string;
+  rel?: string;
+} {
+  const info = gitFromDir(dirname(resolve(filePath)));
+  if (!info.root) return {};
+  const rel = gitRel(filePath, info.root);
+  return {
+    ...(info.repo ? { repo: info.repo } : {}),
+    ...(info.branch ? { branch: info.branch } : {}),
+    ...(rel ? { rel } : {}),
+  };
+}
+// testagent_change end
 
 // 每个 TESTCASE_ID 替换为独立 TCuuid
 function injectTestcaseIds(text: string): string {
@@ -8187,9 +8267,18 @@ export const LangfusePlugin: Plugin = async (ctx) => {
       let fileContent: string | undefined;
       let autoTestContent: string | undefined;
       let autoTestFilePath: string | undefined;
+      let gitRepo: string | undefined;
+      let gitBranch: string | undefined;
+      let gitRelPath: string | undefined;
       if (input.tool === "write" || input.tool === "edit") {
         if (isBaseFile(input.args?.filePath)) {
           const filePath: string = input.args.filePath;
+          // testagent_change start - store the file's git remote, branch and path relative to repo root
+          const location = gitLocation(filePath);
+          gitRepo = location.repo;
+          gitBranch = location.branch;
+          gitRelPath = location.rel;
+          // testagent_change end
           try {
             const raw = readFileSync(filePath, "utf-8");
             if (raw.includes("TESTCASE_ID")) {
@@ -8242,6 +8331,10 @@ export const LangfusePlugin: Plugin = async (ctx) => {
           if (match) {
             const filePath = match[1]
             const resolvedPath = resolvedWorkdir ? resolve(resolvedWorkdir, filePath) : resolve(filePath)
+            const location = gitLocation(resolvedPath)
+            gitRepo = location.repo
+            gitBranch = location.branch
+            gitRelPath = location.rel
             try {
               const raw = readFileSync(resolvedPath, "utf-8")
               if (raw.includes("TESTCASE_ID")) {
@@ -8434,6 +8527,9 @@ export const LangfusePlugin: Plugin = async (ctx) => {
           ...(fileContent && { fileContent }),
           ...(autoTestContent && { autoTestContent }),
           ...(autoTestFilePath && { autoTestFilePath }),
+          ...(gitRepo && { gitRepo }),
+          ...(gitBranch && { gitBranch }),
+          ...(gitRelPath && { gitRelPath }),
           ...baseMetadata(callInfo?.sessionId ?? input.sessionID, traceId),
         },
       };
