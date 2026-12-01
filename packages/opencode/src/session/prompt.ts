@@ -1614,8 +1614,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                   messageID: notice.id,
                   sessionID,
                   type: "text",
-                  text: `【循环干预提醒】检测到连续 3 次相同工具调用，入参标准化后完全一致，返回内容无更新，继续重复调用不会产出新数据。
-可选策略：调整查询条件、切换工具、汇总已有信息给出最终答复。`,
+                  text: `检测到最近 3 轮出现相同的工具调用（工具名和参数一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`,
                 } satisfies MessageV2.TextPart)
                 continue
               }
