@@ -1488,8 +1488,21 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         let guard = 0
         // testagent_change - YOLO 错误自动续跑计数（有上限：RESUME_MAX）
         let resume = 0
-        // testagent_change - 避免同一重复输出在注入续跑提示后立即再次触发
-        let duplicatePrompt = ""
+        // testagent_change start - 本轮 runLoop 的重复输出窗口；注入后续跑提示后清空，避免立刻再触发
+        const dup = { seen: "", stamps: [] as string[] }
+        const stamp = (msg: MessageV2.WithParts): string => {
+          const text = msg.parts
+            .filter((p): p is MessageV2.TextPart => p.type === "text")
+            .map((p) => p.text.trim())
+            .join("\n")
+          const tools = msg.parts
+            .filter((p): p is MessageV2.ToolPart => p.type === "tool")
+            .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
+            .join("|")
+          if (!text && !tools) return ""
+          return `text:[${text}]||tools:[${tools}]`
+        }
+        // testagent_change end
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         // testagent_change start - 估算下一次请求将发送的完整上下文（system + messages + tools）
@@ -1558,67 +1571,66 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
           
-          // testagent_change start - 检测模型连续 3 次返回相同内容（跨多个 assistant 消息）
-          // 更严谨的检测：比较完整内容指纹（文本 + 工具调用），而不仅仅是工具
-          if (step >= 3) {
-            // 生成消息内容指纹：包含所有文本和工具调用信息
-            const getMessageFingerprint = (msg: MessageV2.WithParts): string => {
-              const textParts = msg.parts
-                .filter((p): p is MessageV2.TextPart => p.type === "text")
-                .map((p) => p.text.trim())
-                .join("\n")
-              
-              const toolParts = msg.parts
-                .filter((p): p is MessageV2.ToolPart => p.type === "tool")
-                .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
-                .join("|")
-              
-              return `text:[${textParts}]||tools:[${toolParts}]`
+          // testagent_change start - 检测模型 3 次返回相同内容（仅统计本轮 runLoop 产出）
+          // 连续：AAA；间隔：A_A_A（中间两次必须不同于 A）；ABCABA 两边都不命中
+          if (lastAssistantMsg && !lastAssistantMsg.info.summary && lastAssistantMsg.info.id !== dup.seen && step > 0) {
+            dup.seen = lastAssistantMsg.info.id
+            const next = stamp(lastAssistantMsg)
+            if (next) dup.stamps = [...dup.stamps, next].slice(-5)
+          }
+          const current = dup.stamps.at(-1) ?? ""
+          const recent3 = dup.stamps.slice(-3)
+          const recent5 = dup.stamps.slice(-5)
+          const consecutive = !!current && recent3.length === 3 && recent3.every((item) => item === current)
+          const spaced =
+            !!current &&
+            recent5.length === 5 &&
+            recent5[0] === current &&
+            recent5[2] === current &&
+            recent5[4] === current &&
+            recent5[1] !== current &&
+            recent5[3] !== current
+          const kind = consecutive ? "consecutive" : spaced ? "interval" : ""
+          if (kind && lastAssistantMsg) {
+            yield* Metric.update(Metric.withAttributes(modelDuplicateOutput, {
+              sessionID,
+              kind,
+            }), 1)
+
+            yield* slog.warn(
+              kind === "consecutive"
+                ? "检测到模型连续 3 次返回相同内容，注入续跑提示"
+                : "检测到模型间隔 3 次返回相同内容（A_A_A），注入续跑提示",
+              {
+                step,
+                kind,
+                fingerprint: current.substring(0, 200),
+                assistantId: lastAssistantMsg.info.id,
+              },
+            )
+
+            dup.stamps = []
+            const notice: MessageV2.User = {
+              id: MessageID.ascending(),
+              sessionID,
+              role: "user",
+              parentID: lastAssistantMsg.info.id,
+              time: { created: Date.now() },
+              agent: lastUser.agent,
+              model: lastUser.model,
             }
-            
-            // 获取最近 3 个 assistant 消息的指纹
-            const assistantMsgs = msgs.filter((m) => m.info.role === "assistant")
-            const recentAssistants = assistantMsgs.slice(-3)
-            
-            if (recentAssistants.length === 3) {
-              const fingerprints = recentAssistants.map(getMessageFingerprint)
-              const [first, second, third] = fingerprints
-              
-              // 检查三个指纹是否完全相同
-              if (first === second && second === third && first.length > 0 && first !== duplicatePrompt) {
-                // 记录模型重复输出到 metric
-                yield* Metric.update(Metric.withAttributes(modelDuplicateOutput, { 
-                  sessionID, 
-                }), 1)
-                
-                yield* slog.warn("检测到模型连续 3 次返回相同内容，注入续跑提示", {
-                  step,
-                  fingerprint: first.substring(0, 200),
-                  assistantIds: recentAssistants.map((m) => m.info.id),
-                })
-                
-                const duplicateMsg = recentAssistants[2]
-                duplicatePrompt = first
-                const notice: MessageV2.User = {
-                  id: MessageID.ascending(),
-                  sessionID,
-                  role: "user",
-                  parentID: duplicateMsg.info.id,
-                  time: { created: Date.now() },
-                  agent: lastUser.agent,
-                  model: lastUser.model,
-                }
-                yield* sessions.updateMessage(notice)
-                yield* sessions.updatePart({
-                  id: PartID.ascending(),
-                  messageID: notice.id,
-                  sessionID,
-                  type: "text",
-                  text: `检测到最近 3 轮出现相同的工具调用（工具名和参数一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`,
-                } satisfies MessageV2.TextPart)
-                continue
-              }
-            }
+            yield* sessions.updateMessage(notice)
+            yield* sessions.updatePart({
+              id: PartID.ascending(),
+              messageID: notice.id,
+              sessionID,
+              type: "text",
+              text:
+                kind === "consecutive"
+                  ? `检测到连续 3 次出现相同的模型输出（文本和工具调用一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`
+                  : `检测到间隔重复 3 次相同的模型输出（文本和工具调用一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`,
+            } satisfies MessageV2.TextPart)
+            continue
           }
           // testagent_change end
           
