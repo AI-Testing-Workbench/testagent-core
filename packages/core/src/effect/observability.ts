@@ -423,8 +423,11 @@ export const snapshotFailed = Metric.counter("session.snapshot.failed", {
 export const modelOutputAbnormal = Metric.counter("session.model.output_abnormal", {
   description: "Model output status abnormal (finish_reason length/stop with invalid tools), auto-stopped to prevent infinite loop",
 }) // testagent_change
-export const modelDuplicateOutput = Metric.counter("session.model.duplicate_output", { // testagent_change
-  description: "Model returned identical content 3 times consecutively or in an A_A_A interval pattern, auto-continued to prevent infinite loop", // testagent_change
+export const modelDuplicateOutputConsecutive = Metric.counter("session.model.duplicate_output.consecutive", { // testagent_change
+  description: "Model returned identical content 3 times consecutively (AAA), auto-continued to prevent infinite loop", // testagent_change
+}) // testagent_change
+export const modelDuplicateOutputInterval = Metric.counter("session.model.duplicate_output.interval", { // testagent_change
+  description: "Model returned identical content 3 times in an A_A_A interval pattern, auto-continued to prevent infinite loop", // testagent_change
 }) // testagent_change
 export const modelColonTerminated = Metric.counter("session.model.colon_terminated", { // testagent_change
   description: "Model text output ended with non-terminator (colon, comma, etc) or empty, or last line only has text and spaces, no tool_calls - possible abnormal termination", // testagent_change

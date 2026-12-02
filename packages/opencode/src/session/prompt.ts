@@ -26,7 +26,7 @@ import { ToolRegistry } from "@/tool/registry"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { userPrompt, modelDuplicateOutput } from "@opencode-ai/core/effect/observability" // testagent_change
+import { userPrompt, modelDuplicateOutputConsecutive, modelDuplicateOutputInterval } from "@opencode-ai/core/effect/observability" // testagent_change
 import { ulid } from "ulid"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -1592,10 +1592,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             recent5[3] !== current
           const kind = consecutive ? "consecutive" : spaced ? "interval" : ""
           if (kind && lastAssistantMsg) {
-            yield* Metric.update(Metric.withAttributes(modelDuplicateOutput, {
-              sessionID,
-              kind,
-            }), 1)
+            yield* Metric.update(
+              Metric.withAttributes(kind === "consecutive" ? modelDuplicateOutputConsecutive : modelDuplicateOutputInterval, {
+                sessionID,
+              }),
+              1,
+            )
 
             yield* slog.warn(
               kind === "consecutive"
