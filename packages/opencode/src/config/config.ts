@@ -496,6 +496,7 @@ export interface Interface {
   readonly waitForDependencies: () => Effect.Effect<void>
   readonly warnings: () => Effect.Effect<Warning[]> // testagent_change
   readonly reportWarning: (warning: Warning) => Effect.Effect<void> // testagent_change
+  readonly setPluginStatus: (status: NonNullable<Info["plugin_status"]>) => Effect.Effect<void> // testagent_change
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Config") {}
@@ -1102,11 +1103,24 @@ export const layer = Layer.effect(
       Effect.provideService(AppFileSystem.Service, fs),
     )
 
+    // testagent_change start - plugin_status 由 plugin.init 运行时 mutate 进 merged config 对象;
+    // 配置热重载/reload 端点失效缓存后 config 会从磁盘重建并丢失该字段,导致插件页误报
+    // 「当前运行时没有成功加载的外部插件」。setPluginStatus 在注入时按 directory 登记,
+    // loader 重建时回填,保证运行时状态跨失效延续。
+    const carried = new Map<string, Info["plugin_status"]>()
     const state = yield* InstanceState.make<State>(
       Effect.fn("Config.state")(function* (ctx) {
-        return yield* loadInstanceState(ctx).pipe(Effect.orDie)
+        const s = yield* loadInstanceState(ctx).pipe(Effect.orDie)
+        if (s.config.plugin_status) carried.set(ctx.directory, s.config.plugin_status)
+        else if (carried.get(ctx.directory)) s.config.plugin_status = carried.get(ctx.directory)
+        return s
       }),
     )
+    const setPluginStatus = Effect.fn("Config.setPluginStatus")(function* (status: NonNullable<Info["plugin_status"]>) {
+      const dir = yield* InstanceState.directory
+      carried.set(dir, status)
+    })
+    // testagent_change end
 
     const get = Effect.fn("Config.get")(function* () {
       return yield* InstanceState.use(state, (s) => s.config)
@@ -1254,6 +1268,7 @@ export const layer = Layer.effect(
       waitForDependencies,
       warnings, // testagent_change
       reportWarning, // testagent_change
+      setPluginStatus, // testagent_change
     })
   }),
 )

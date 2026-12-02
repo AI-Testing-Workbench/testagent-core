@@ -10,9 +10,13 @@ export function make(overrides: Partial<Config.Interface> = {}) {
     update: () => Effect.void,
     updateGlobal: (config) => Effect.succeed({ info: config, changed: false }),
     invalidate: () => Effect.void,
+    invalidateInstance: () => Effect.void, // testagent_change
     directories: () => Effect.succeed([]),
     testagentDirectories: () => Effect.succeed([]), // testagent_change
     waitForDependencies: () => Effect.void,
+    warnings: () => Effect.succeed([]), // testagent_change
+    reportWarning: () => Effect.void, // testagent_change
+    setPluginStatus: () => Effect.void, // testagent_change
     ...overrides,
   })
 }

@@ -14,6 +14,9 @@ import { Effect, Layer } from "effect"
 
 const log = Log.create({ service: "bootstrap" })
 import { Config } from "@/config/config"
+// testagent_change start - config hot reload
+import { ConfigWatch } from "@/testagent/config-watch"
+// testagent_change end
 import { Service } from "./bootstrap-service"
 
 export { Service } from "./bootstrap-service"
@@ -35,6 +38,9 @@ export const layer = Layer.effect(
     const shareNext = yield* ShareNext.Service
     const snapshot = yield* Snapshot.Service
     const vcs = yield* Vcs.Service
+    // testagent_change start
+    const configWatch = yield* ConfigWatch.Service
+    // testagent_change end
 
     const run = Effect.gen(function* () {
       const ctx = yield* InstanceState.context
@@ -60,6 +66,9 @@ export const layer = Layer.effect(
         { name: "vcs", svc: vcs },
         { name: "snapshot", svc: snapshot },
         { name: "project", svc: project },
+        // testagent_change start - watch config files for hot reload
+        { name: "configWatch", svc: configWatch },
+        // testagent_change end
       ]
       yield* Effect.forEach(
         named,
@@ -105,6 +114,9 @@ export const defaultLayer: Layer.Layer<Service> = layer.pipe(
     ShareNext.defaultLayer,
     Snapshot.defaultLayer,
     Vcs.defaultLayer,
+    // testagent_change start
+    ConfigWatch.defaultLayer,
+    // testagent_change end
   ]),
 )
 

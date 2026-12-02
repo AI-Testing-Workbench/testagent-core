@@ -390,6 +390,7 @@ export const layer = Layer.effect(
 
         // testagent_change start - expose runtime plugin status for settings UI
         cfg.plugin_status = pluginResults
+        yield* config.setPluginStatus(pluginResults)
         GlobalBus.emit("event", {
           directory: ctx.directory,
           payload: {

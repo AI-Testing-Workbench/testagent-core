@@ -10,6 +10,11 @@ import { withStatics } from "@/util/schema"
 import { Config } from "@/config/config"
 import { MCP } from "../mcp"
 import { Skill } from "../skill"
+// testagent_change start
+import * as Log from "@opencode-ai/core/util/log"
+
+const log = Log.create({ service: "command" })
+// testagent_change end
 import PROMPT_INITIALIZE from "./template/initialize.txt"
 import PROMPT_REVIEW from "./template/review.txt"
 
@@ -151,7 +156,12 @@ export const layer = Layer.effect(
       }
 
       for (const item of yield* skill.all()) {
-        if (commands[item.name]) continue
+        // testagent_change start - skill 被同名 command/mcp prompt 遮蔽时留痕,便于排查 slash 缺失
+        if (commands[item.name]) {
+          log.warn("skill shadowed by existing command", { name: item.name, source: commands[item.name].source })
+          continue
+        }
+        // testagent_change end
         commands[item.name] = {
           name: item.name,
           description: item.description,
@@ -166,6 +176,9 @@ export const layer = Layer.effect(
           // testagent_change end
         }
       }
+
+      // testagent_change - 记录重建结果,排查 slash 缺失时直接对照日志
+      log.info("command state built", { count: Object.keys(commands).length, names: Object.keys(commands).join(",") })
 
       return {
         commands,

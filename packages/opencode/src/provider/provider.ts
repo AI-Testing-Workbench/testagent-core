@@ -1023,6 +1023,8 @@ export interface Interface {
   ) => Effect.Effect<{ providerID: ProviderID; modelID: string } | undefined>
   readonly getSmallModel: (providerID: ProviderID) => Effect.Effect<Model | undefined>
   readonly defaultModel: () => Effect.Effect<{ providerID: ProviderID; modelID: ModelID }>
+  // testagent_change - config hot reload
+  readonly reload: () => Effect.Effect<void>
 }
 
 interface State {
@@ -1950,7 +1952,15 @@ const layer: Layer.Layer<
       }
     })
 
-    return Service.of({ list, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel })
+    // testagent_change start - config hot reload: provider state caches the config
+    // snapshot at construction, so invalidate config first, then rebuild lazily.
+    const reload = Effect.fn("Provider.reload")(function* () {
+      yield* config.invalidateInstance()
+      yield* InstanceState.invalidate(state)
+    })
+    // testagent_change end
+
+    return Service.of({ list, getProvider, getModel, getLanguage, closest, getSmallModel, defaultModel, reload })
   }),
 )
 
