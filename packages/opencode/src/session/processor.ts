@@ -49,12 +49,13 @@ import {
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
 
-export type Result = "compact" | "stop" | "continue" | "recovery" // testagent_change - 添加 recovery 结果类型用于异常终止恢复
+export type Result = "compact" | "stop" | "continue" | "recovery" // testagent_change - recovery：注入用户消息后续跑（文本异常终止 / 工具 JSON 解析失败）
 
 export type Event = LLM.Event
 
 export interface Handle {
   readonly message: MessageV2.Assistant
+  readonly recoveryText?: string // testagent_change - recovery 注入用户消息时使用的续跑文案
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: MessageV2.ToolPart) => MessageV2.ToolPart,
@@ -99,7 +100,8 @@ interface ProcessorContext extends Input {
   tokenEstimates?: { system: number; messages: number; tools: number }
   streamStartTime?: number // testagent_change
   emitted: boolean // testagent_change - 本轮是否已流出可见输出（文本/推理/工具入参）
-  needsRecovery: boolean // testagent_change - 检测到异常终止，需要自动恢复
+  needsRecovery: boolean // testagent_change - 需要注入用户消息后续跑
+  recoveryText?: string // testagent_change - 注入用户消息续跑时使用的文案
 }
 
 type StreamEvent = Event
@@ -586,7 +588,7 @@ export const layer: Layer.Layer<
             // testagent_change start - 检测存在 invalid 工具且 finish_reason 为 length 或 stop 的情况
             // 当存在 invalid 工具调用（AI SDK 的 experimental_repairToolCall 将参数验证失败转换为此特殊工具），
             // 并且 finish_reason 为 "length" 或 "stop" 时：
-            // - state.input.error 以 "Invalid input for tool ${tool}: JSON parsing failed:" 开头：提示模型后继续
+            // - state.input.error 以 "Invalid input for tool ${tool}: JSON parsing failed:" 开头：注入用户消息后续跑
             //   finish_reason 为 length 或 error 长度 > 2000：内容过长/生成中断
             //   否则：格式错误或异常中断
             // - 其它校验失败：停止循环，避免无限重试相同的失败调用
@@ -614,43 +616,23 @@ export const layer: Layer.Layer<
                   ctx.blocked = true
                 } else {
                   yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
-                  yield* Effect.forEach(
-                    parsed,
-                    (part) => {
-                      const prev = typeof part.state.input.error === "string" ? part.state.input.error : ""
-                      const hint =
-                        value.finishReason === "length" || prev.length > 2000
-                          ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整，请改变策略进行简化输出或分批处理。"
-                          : "本轮输出的工具调用 JSON 无法解析，可能存在格式错误或生成过程中异常中断。请改变策略请确保所有括号、引号成对闭合；如果内容较长，请简化输出或分批处理。"
-                      const state = part.state
-                      if (state.status === "completed") {
-                        if (state.output.includes(hint)) return Effect.void
-                        return session.updatePart({
-                          ...part,
-                          state: {
-                            ...state,
-                            output: `${state.output}\n${hint}`,
-                            input: {
-                              ...state.input,
-                              error: prev.includes(hint) ? prev : prev ? `${prev}\n${hint}` : hint,
-                            },
-                          },
-                        })
-                      }
-                      if (state.status === "error") {
-                        if (state.error.includes(hint)) return Effect.void
-                        return session.updatePart({
-                          ...part,
-                          state: {
-                            ...state,
-                            error: `${state.error}\n${hint}`,
-                          },
-                        })
-                      }
-                      return Effect.void
-                    },
-                    { discard: true },
-                  )
+                  const long = parsed.some((part) => {
+                    const error = part.state.input.error
+                    return typeof error === "string" && error.length > 2000
+                  })
+                  ctx.recoveryText =
+                    value.finishReason === "length" || long
+                      ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整，请改变策略进行简化输出或分批处理。"
+                      : "本轮输出的工具调用 JSON 无法解析，可能存在格式错误或生成过程中异常中断。请改变策略请确保所有括号、引号成对闭合；如果内容较长，请简化输出或分批处理。"
+                  log.warn("检测到工具调用 JSON 无法解析，将自动注入用户消息续跑", {
+                    sessionID: ctx.sessionID,
+                    messageID: ctx.assistantMessage.id,
+                    modelID: ctx.model.id,
+                    providerID: ctx.model.providerID,
+                    finishReason: value.finishReason,
+                    count: parsed.length,
+                  })
+                  ctx.needsRecovery = true
                 }
               }
             }
@@ -717,7 +699,7 @@ export const layer: Layer.Layer<
                     }),
                     1,
                   )
-                  // 设置恢复标记，让 processor 返回 "recovery" 结果
+                  ctx.recoveryText = "你的上一条回复似乎被中断了，请继续完成你之前的回答。"
                   ctx.needsRecovery = true
                 }
               }
@@ -1154,7 +1136,7 @@ export const layer: Layer.Layer<
             ToolGap.reset(ctx.sessionID)
             return "compact"
           }
-          if (ctx.needsRecovery) return "recovery" // testagent_change - 检测到异常终止，返回 recovery
+          if (ctx.needsRecovery) return "recovery" // testagent_change - 需要注入用户消息续跑
           if (ctx.blocked || ctx.assistantMessage.error) {
             ToolGap.reset(ctx.sessionID)
             return "stop"
@@ -1167,6 +1149,9 @@ export const layer: Layer.Layer<
       return {
         get message() {
           return ctx.assistantMessage
+        },
+        get recoveryText() {
+          return ctx.recoveryText
         },
         updateToolCall,
         completeToolCall,

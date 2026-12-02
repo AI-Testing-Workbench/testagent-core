@@ -1910,9 +1910,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               }
             }
 
-            // testagent_change start - 检测到异常终止时自动注入用户消息请求继续
+            // testagent_change start - processor 返回 recovery 时注入用户消息续跑
+            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败
+            // 续跑文案由 processor 按场景写入 handle.recoveryText
             if (result === "recovery") {
-              yield* slog.info("检测到模型异常终止，自动注入 continuation 消息并继续", {
+              yield* slog.info("检测到需要续跑，自动注入 continuation 消息并继续", {
                 sessionID,
                 messageID: handle.message.id,
               })
@@ -1936,7 +1938,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 messageID: recoveryUser.id,
                 sessionID,
                 type: "text",
-                text: "你的上一条回复似乎被中断了，请继续完成你之前的回答。",
+                text: handle.recoveryText!,
               } satisfies MessageV2.TextPart)
 
               // 继续循环
