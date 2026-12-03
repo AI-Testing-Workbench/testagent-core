@@ -1627,10 +1627,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               messageID: notice.id,
               sessionID,
               type: "text",
+              synthetic: true,
               text:
                 kind === "consecutive"
-                  ? `检测到连续 3 次出现相同的模型输出（文本和工具调用一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`
-                  : `检测到间隔重复 3 次相同的模型输出（文本和工具调用一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`,
+                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数）。这说明当前策略无法推进任务。停止重复 —— 不要再用相同参数调用相同工具，换个思路：调整查询条件、尝试不同的工具、或直接用现有信息给出答复。"
+                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数）。这说明当前策略无法推进任务。停止重复 —— 不要再用相同参数调用相同工具，换个思路：调整查询条件、尝试不同的工具、或直接用现有信息给出答复。",
+              metadata: { kind: "recovery", label: "陷入循环" },
             } satisfies MessageV2.TextPart)
             continue
           }
@@ -1934,13 +1936,15 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               }
               yield* sessions.updateMessage(recoveryUser)
 
-              // testagent_change - recovery 用户消息需要在 UI 中可见，不加 synthetic
+              // testagent_change - synthetic 不当作用户气泡；metadata.kind=recovery 走折叠条
               yield* sessions.updatePart({
                 id: PartID.ascending(),
                 messageID: recoveryUser.id,
                 sessionID,
                 type: "text",
+                synthetic: true,
                 text: handle.recoveryText!,
+                metadata: { kind: "recovery", label: handle.recoveryLabel },
               } satisfies MessageV2.TextPart)
 
               // 继续循环
