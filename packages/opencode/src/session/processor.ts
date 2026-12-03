@@ -671,12 +671,15 @@ export const layer: Layer.Layer<
                     yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
                     const long = parsed.some((part) => {
                       const error = part.state.input.error
-                      return typeof error === "string" && error.length > 2000
+                      return typeof error === "string" && error.length > 1000
                     })
-                    ctx.recoveryText = long
+                    const isWriteLong = parsed.length === 1 && parsed[0].state.input.tool === "write" && long
+                    ctx.recoveryText = isWriteLong
+                      ? "write 工具调用的 JSON 参数解析失败，由于文件内容过长容易截断，导致 JSON 结构不完整。请将文件内容分批写入。"
+                      : long
                         ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整。请简化输出或分批处理。"
                         : "本轮输出的工具调用 JSON 无法解析，可能是括号或引号未正确闭合。请检查格式后重试，如内容较长请分批处理。"
-                    ctx.recoveryLabel = long ? "工具调用被截断" : "工具调用格式错误"
+                    ctx.recoveryLabel = isWriteLong ? "文件写入截断" : long ? "工具调用被截断" : "工具调用格式错误"
                     log.warn("检测到工具调用 JSON 无法解析（stop），将自动注入用户消息续跑", {
                       sessionID: ctx.sessionID,
                       messageID: ctx.assistantMessage.id,

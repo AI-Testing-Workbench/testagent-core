@@ -68,6 +68,7 @@ export class Request extends Schema.Class<Request>("QuestionRequest")({
     description: "Questions to ask",
   }),
   tool: Schema.optional(Tool),
+  userMessageID: Schema.optional(MessageID),
 }) {
   static readonly zod = zod(this)
 }
@@ -124,6 +125,7 @@ export interface Interface {
     sessionID: SessionID
     questions: ReadonlyArray<Info>
     tool?: Tool
+    userMessageID?: MessageID
   }) => Effect.Effect<ReadonlyArray<Answer>, RejectedError>
   readonly reply: (input: { requestID: QuestionID; answers: ReadonlyArray<Answer> }) => Effect.Effect<void>
   readonly reject: (requestID: QuestionID) => Effect.Effect<void>
@@ -159,6 +161,7 @@ export const layer = Layer.effect(
       sessionID: SessionID
       questions: ReadonlyArray<Info>
       tool?: Tool
+      userMessageID?: MessageID
     }) {
       // testagent_change start - YOLO 模式（全局开关）：用户不在场，新问题直接按第一个选项自动答复
       // （与 cline yolo 的 question 处理一致；工具列表过滤是第一道，这里是兜底，
@@ -179,6 +182,7 @@ export const layer = Layer.effect(
         sessionID: input.sessionID,
         questions: input.questions,
         tool: input.tool,
+        userMessageID: input.userMessageID,
       })
       pending.set(id, { info, deferred })
       yield* bus.publish(Event.Asked, info)

@@ -16,6 +16,7 @@ export type DynamicDescription = (agent: Agent.Info) => Effect.Effect<string>
 export type Context<M extends Metadata = Metadata> = {
   sessionID: SessionID
   messageID: MessageID
+  userMessageID?: MessageID
   agent: string
   abort: AbortSignal
   callID?: string
