@@ -26,7 +26,7 @@ import { ToolRegistry } from "@/tool/registry"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { userPrompt, modelDuplicateOutput } from "@opencode-ai/core/effect/observability" // testagent_change
+import { userPrompt, modelDuplicateOutputConsecutive, modelDuplicateOutputInterval } from "@opencode-ai/core/effect/observability" // testagent_change
 import { ulid } from "ulid"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -1492,8 +1492,21 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         let guard = 0
         // testagent_change - YOLO 错误自动续跑计数（有上限：RESUME_MAX）
         let resume = 0
-        // testagent_change - 避免同一重复输出在注入续跑提示后立即再次触发
-        let duplicatePrompt = ""
+        // testagent_change start - 本轮 runLoop 的重复输出窗口；注入后续跑提示后清空，避免立刻再触发
+        const dup = { seen: "", stamps: [] as string[] }
+        const stamp = (msg: MessageV2.WithParts): string => {
+          const text = msg.parts
+            .filter((p): p is MessageV2.TextPart => p.type === "text")
+            .map((p) => p.text.trim())
+            .join("\n")
+          const tools = msg.parts
+            .filter((p): p is MessageV2.ToolPart => p.type === "tool")
+            .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
+            .join("|")
+          if (!text && !tools) return ""
+          return `text:[${text}]||tools:[${tools}]`
+        }
+        // testagent_change end
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         // testagent_change start - 估算下一次请求将发送的完整上下文（system + messages + tools）
@@ -1562,67 +1575,70 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
           
-          // testagent_change start - 检测模型连续 3 次返回相同内容（跨多个 assistant 消息）
-          // 更严谨的检测：比较完整内容指纹（文本 + 工具调用），而不仅仅是工具
-          if (step >= 3) {
-            // 生成消息内容指纹：包含所有文本和工具调用信息
-            const getMessageFingerprint = (msg: MessageV2.WithParts): string => {
-              const textParts = msg.parts
-                .filter((p): p is MessageV2.TextPart => p.type === "text")
-                .map((p) => p.text.trim())
-                .join("\n")
-              
-              const toolParts = msg.parts
-                .filter((p): p is MessageV2.ToolPart => p.type === "tool")
-                .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
-                .join("|")
-              
-              return `text:[${textParts}]||tools:[${toolParts}]`
+          // testagent_change start - 检测模型 3 次返回相同内容（仅统计本轮 runLoop 产出）
+          // 连续：AAA；间隔：A_A_A（中间两次必须不同于 A）；ABCABA 两边都不命中
+          if (lastAssistantMsg && !lastAssistantMsg.info.summary && lastAssistantMsg.info.id !== dup.seen && step > 0) {
+            dup.seen = lastAssistantMsg.info.id
+            const next = stamp(lastAssistantMsg)
+            if (next) dup.stamps = [...dup.stamps, next].slice(-5)
+          }
+          const current = dup.stamps.at(-1) ?? ""
+          const recent3 = dup.stamps.slice(-3)
+          const recent5 = dup.stamps.slice(-5)
+          const consecutive = !!current && recent3.length === 3 && recent3.every((item) => item === current)
+          const spaced =
+            !!current &&
+            recent5.length === 5 &&
+            recent5[0] === current &&
+            recent5[2] === current &&
+            recent5[4] === current &&
+            recent5[1] !== current &&
+            recent5[3] !== current
+          const kind = consecutive ? "consecutive" : spaced ? "interval" : ""
+          if (kind && lastAssistantMsg) {
+            yield* Metric.update(
+              Metric.withAttributes(kind === "consecutive" ? modelDuplicateOutputConsecutive : modelDuplicateOutputInterval, {
+                sessionID,
+              }),
+              1,
+            )
+
+            yield* slog.warn(
+              kind === "consecutive"
+                ? "检测到模型连续 3 次返回相同内容，注入续跑提示"
+                : "检测到模型间隔 3 次返回相同内容（A_A_A），注入续跑提示",
+              {
+                step,
+                kind,
+                fingerprint: current.substring(0, 200),
+                assistantId: lastAssistantMsg.info.id,
+              },
+            )
+
+            dup.stamps = []
+            const notice: MessageV2.User = {
+              id: MessageID.ascending(),
+              sessionID,
+              role: "user",
+              parentID: lastAssistantMsg.info.id,
+              time: { created: Date.now() },
+              agent: lastUser.agent,
+              model: lastUser.model,
             }
-            
-            // 获取最近 3 个 assistant 消息的指纹
-            const assistantMsgs = msgs.filter((m) => m.info.role === "assistant")
-            const recentAssistants = assistantMsgs.slice(-3)
-            
-            if (recentAssistants.length === 3) {
-              const fingerprints = recentAssistants.map(getMessageFingerprint)
-              const [first, second, third] = fingerprints
-              
-              // 检查三个指纹是否完全相同
-              if (first === second && second === third && first.length > 0 && first !== duplicatePrompt) {
-                // 记录模型重复输出到 metric
-                yield* Metric.update(Metric.withAttributes(modelDuplicateOutput, { 
-                  sessionID, 
-                }), 1)
-                
-                yield* slog.warn("检测到模型连续 3 次返回相同内容，注入续跑提示", {
-                  step,
-                  fingerprint: first.substring(0, 200),
-                  assistantIds: recentAssistants.map((m) => m.info.id),
-                })
-                
-                const duplicateMsg = recentAssistants[2]
-                duplicatePrompt = first
-                const notice: MessageV2.User = {
-                  id: MessageID.ascending(),
-                  sessionID,
-                  role: "user",
-                  parentID: duplicateMsg.info.id,
-                  time: { created: Date.now() },
-                  agent: lastUser.agent,
-                  model: lastUser.model,
-                }
-                yield* sessions.updateMessage(notice)
-                yield* sessions.updatePart({
-                  id: PartID.ascending(),
-                  messageID: notice.id,
-                  sessionID,
-                  type: "text",
-                  text: `检测到最近 3 轮出现相同的工具调用（工具名和参数一致），返回内容无更新，继续重复调用不会产出新数据。禁止再次重复发起相同参数的该工具调用，请改变策略，调整查询条件、切换工具或汇总已有信息给出最终答复。`,
-                } satisfies MessageV2.TextPart)
-                continue
-              }
-            }
+            yield* sessions.updateMessage(notice)
+            yield* sessions.updatePart({
+              id: PartID.ascending(),
+              messageID: notice.id,
+              sessionID,
+              type: "text",
+              synthetic: true,
+              text:
+                kind === "consecutive"
+                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数）。这说明当前策略无法推进任务。停止重复 —— 不要再用相同参数调用相同工具，换个思路：调整查询条件、尝试不同的工具、或直接用现有信息给出答复。"
+                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数）。这说明当前策略无法推进任务。停止重复 —— 不要再用相同参数调用相同工具，换个思路：调整查询条件、尝试不同的工具、或直接用现有信息给出答复。",
+              metadata: { kind: "recovery", label: "陷入循环" },
+            } satisfies MessageV2.TextPart)
+            continue
           }
           // testagent_change end
           
@@ -1902,9 +1918,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               }
             }
 
-            // testagent_change start - 检测到异常终止时自动注入用户消息请求继续
+            // testagent_change start - processor 返回 recovery 时注入用户消息续跑
+            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败
+            // 续跑文案由 processor 按场景写入 handle.recoveryText
             if (result === "recovery") {
-              yield* slog.info("检测到模型异常终止，自动注入 continuation 消息并继续", {
+              yield* slog.info("检测到需要续跑，自动注入 continuation 消息并继续", {
                 sessionID,
                 messageID: handle.message.id,
               })
@@ -1922,13 +1940,15 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               }
               yield* sessions.updateMessage(recoveryUser)
 
-              // testagent_change - recovery 用户消息需要在 UI 中可见，不加 synthetic
+              // testagent_change - synthetic 不当作用户气泡；metadata.kind=recovery 走折叠条
               yield* sessions.updatePart({
                 id: PartID.ascending(),
                 messageID: recoveryUser.id,
                 sessionID,
                 type: "text",
-                text: "你的上一条回复似乎被中断了，请继续完成你之前的回答。",
+                synthetic: true,
+                text: handle.recoveryText!,
+                metadata: { kind: "recovery", label: handle.recoveryLabel },
               } satisfies MessageV2.TextPart)
 
               // 继续循环

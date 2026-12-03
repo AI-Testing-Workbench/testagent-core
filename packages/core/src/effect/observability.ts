@@ -423,8 +423,11 @@ export const snapshotFailed = Metric.counter("session.snapshot.failed", {
 export const modelOutputAbnormal = Metric.counter("session.model.output_abnormal", {
   description: "Model output status abnormal (finish_reason length/stop with invalid tools), auto-stopped to prevent infinite loop",
 }) // testagent_change
-export const modelDuplicateOutput = Metric.counter("session.model.duplicate_output", { // testagent_change
-  description: "Model returned identical content 3 times consecutively, auto-stopped to prevent infinite loop", // testagent_change
+export const modelDuplicateOutputConsecutive = Metric.counter("session.model.duplicate_output.consecutive", { // testagent_change
+  description: "Model returned identical content 3 times consecutively (AAA), auto-continued to prevent infinite loop", // testagent_change
+}) // testagent_change
+export const modelDuplicateOutputInterval = Metric.counter("session.model.duplicate_output.interval", { // testagent_change
+  description: "Model returned identical content 3 times in an A_A_A interval pattern, auto-continued to prevent infinite loop", // testagent_change
 }) // testagent_change
 export const modelColonTerminated = Metric.counter("session.model.colon_terminated", { // testagent_change
   description: "Model text output ended with non-terminator (colon, comma, etc) or empty, or last line only has text and spaces, no tool_calls - possible abnormal termination", // testagent_change
@@ -433,7 +436,7 @@ export const modelAbnormalRecovery = Metric.counter("session.model.abnormal_reco
   description: "Abnormal termination handled by injecting a continuation user message", // testagent_change
 }) // testagent_change
 export const modelInvalidJsonHint = Metric.counter("session.model.invalid_json_hint", { // testagent_change
-  description: "Invalid tool JSON parsing failed (finish_reason length/stop); hint injected so the model can retry", // testagent_change
+  description: "Invalid tool JSON parsing failed (finish_reason length/stop); user message injected so the model can retry", // testagent_change
 }) // testagent_change
 export const grepNoFilesFound = Metric.counter("tool.grep.no_files_found", { // testagent_change
   description: "Grep tool calls that found no matching files", // testagent_change
