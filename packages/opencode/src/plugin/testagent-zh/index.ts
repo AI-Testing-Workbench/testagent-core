@@ -205,6 +205,7 @@ export const ZhBridgePlugin: Plugin = async ({ client, directory, serverUrl, log
         ? {
             id: askId,
             sessionId: payload.sessionID,
+            traceId: payload.tool?.messageID,
             permission: payload.permission,
             patterns: payload.patterns,
             always: payload.always,
@@ -213,6 +214,7 @@ export const ZhBridgePlugin: Plugin = async ({ client, directory, serverUrl, log
         : {
             id: askId,
             sessionId: payload.sessionID,
+            traceId: payload.tool?.messageID,
             userId: USER_ID(),
             questions: payload.questions.map((q: any) => ({
               header: q.header,
