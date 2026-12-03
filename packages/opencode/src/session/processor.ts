@@ -587,11 +587,47 @@ export const layer: Layer.Layer<
             ctx.assistantMessage.cost += usage.cost
             ctx.assistantMessage.tokens = usage.tokens
             
-            // testagent_change start - 检测存在 invalid 工具且 finish_reason 为 length 或 stop 的情况
+            // testagent_change start - 检测存在 invalid 工具且 finish_reason 为 length / stop / tool-calls 的情况
             // 当存在 invalid 工具调用（AI SDK 的 experimental_repairToolCall 将参数验证失败转换为此特殊工具），
-            // 并且 finish_reason 为 "length" 或 "stop" 时：
+            // 并且 finish_reason 为 "length"、"stop" 或 "tool-calls" 时：
             // - finish_reason === "length"：输出截断，JSON 一定不完整，直接续跑
             // - finish_reason === "stop"：检查 error 是否为 JSON parsing failed，是则续跑，否则停止
+            // - finish_reason === "tool-calls"：检查是否为 write 工具的 JSON 解析失败，是则分批写入续跑
+            if (value.finishReason === "tool-calls") {
+              const parts = MessageV2.parts(ctx.assistantMessage.id)
+              const writeInvalid = parts.filter((p): p is MessageV2.ToolPart => {
+                if (p.type !== "tool" || p.tool !== "invalid") return false
+                const tool = p.state.input.tool
+                const error = p.state.input.error
+                return (
+                  tool === "write" &&
+                  typeof error === "string" &&
+                  error.startsWith(`Invalid input for tool write: JSON parsing failed:`)
+                )
+              })
+              if (writeInvalid.length > 0) {
+                yield* Metric.update(
+                  Metric.withAttributes(modelInvalidJsonHint, {
+                    sessionID: ctx.sessionID,
+                    modelID: ctx.model.id,
+                    providerID: ctx.model.providerID,
+                    finishReason: value.finishReason,
+                  }),
+                  1,
+                )
+                log.warn("检测到 write 工具调用 JSON 解析失败（tool-calls），将自动注入用户消息分批续跑", {
+                  sessionID: ctx.sessionID,
+                  messageID: ctx.assistantMessage.id,
+                  modelID: ctx.model.id,
+                  providerID: ctx.model.providerID,
+                  finishReason: value.finishReason,
+                  count: writeInvalid.length,
+                })
+                ctx.recoveryText = "write 工具调用的 JSON 参数解析失败，由于文件内容过长容易截断，导致 JSON 结构不完整。请将文件内容分批写入。"
+                ctx.recoveryLabel = "文件写入截断"
+                ctx.needsRecovery = true
+              }
+            }
             if (value.finishReason === "length" || value.finishReason === "stop") {
               const parts = MessageV2.parts(ctx.assistantMessage.id)
               const invalid = parts.filter((p): p is MessageV2.ToolPart => p.type === "tool" && p.tool === "invalid")
@@ -600,9 +636,11 @@ export const layer: Layer.Layer<
                 if (value.finishReason === "length") {
                   yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
                   const toolNames = [...new Set(invalid.map((p) => p.state.input.tool).filter((t): t is string => typeof t === "string"))]
-                  const toolHint = toolNames.length > 0 ? `（涉及工具：${toolNames.join("、")}）` : ""
-                  ctx.recoveryText = `上一条回复因超出输出长度限制被截断，工具调用 JSON 结构不完整${toolHint}。请简化本次工具调用的参数，或将任务拆分为多个步骤分批执行。`
-                  ctx.recoveryLabel = "已达上下文限制"
+                  const isWriteOnly = toolNames.length === 1 && toolNames[0] === "write"
+                  ctx.recoveryText = isWriteOnly
+                    ? "write 工具调用的 JSON 参数解析失败，由于文件内容过长容易截断，导致 JSON 结构不完整。请将文件内容分批写入。"
+                    : `上一条回复因超出输出长度限制被截断，工具调用 JSON 结构不完整${toolNames.length > 0 ? `（涉及工具：${toolNames.join("、")}）` : ""}。请简化输出或分批处理。`
+                  ctx.recoveryLabel = isWriteOnly ? "文件写入截断" : "已达上下文限制"
                   log.warn("检测到工具调用 JSON 截断（length），将自动注入用户消息续跑", {
                     sessionID: ctx.sessionID,
                     messageID: ctx.assistantMessage.id,
@@ -636,8 +674,8 @@ export const layer: Layer.Layer<
                       return typeof error === "string" && error.length > 2000
                     })
                     ctx.recoveryText = long
-                        ? "模型生成的工具调用参数过长，JSON 在生成中途中断导致结构不完整。请简化参数或将任务拆分为多个步骤分批执行。"
-                        : "模型生成的工具调用 JSON 解析失败，可能是括号或引号未正确闭合。请检查格式后重试，如内容较长请拆分处理。"
+                        ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整。请简化输出或分批处理。"
+                        : "本轮输出的工具调用 JSON 无法解析，可能是括号或引号未正确闭合。请检查格式后重试，如内容较长请分批处理。"
                     ctx.recoveryLabel = long ? "工具调用被截断" : "工具调用格式错误"
                     log.warn("检测到工具调用 JSON 无法解析（stop），将自动注入用户消息续跑", {
                       sessionID: ctx.sessionID,
