@@ -18,11 +18,18 @@ import {
   YoloGetResult, // testagent_change
   YoloSetPayload, // testagent_change
   YoloSetResult, // testagent_change
+  QuestionPolicyClearPayload, // testagent_change
+  QuestionPolicySetPayload, // testagent_change
+  QuestionPolicySetResult, // testagent_change
 } from "../groups/testagent" // testagent_change
 import type { StoredToken } from "@/external-auth"
 import { EnvVarsConfigInvalidError } from "@/testagent/env-vars" // testagent_change
 // testagent_change start - YOLO 模式状态
 import { Yolo } from "@/testagent/yolo"
+// testagent_change end
+// testagent_change start - 无人值守问答策略
+import { QuestionPolicy } from "@/testagent/question-policy"
+import { ProviderID, ModelID } from "@/provider/schema"
 // testagent_change end
 
 const log = Log.create({ service: "server" })
@@ -200,6 +207,31 @@ export const testagentHandlers = HttpApiBuilder.group(RootHttpApi, "testagent", 
     })
     // testagent_change end
 
+    // testagent_change start - 无人值守问答策略 handler（按 session 设置/清理）
+    const questionPolicySet = Effect.fn("TestagentHttpApi.questionPolicySet")(function* (ctx: {
+      payload: typeof QuestionPolicySetPayload.Type
+    }) {
+      const { sessionID, entries, answerModel } = ctx.payload
+      QuestionPolicy.set(sessionID, {
+        entries: entries?.map((entry) => ({ ...entry })),
+        answerModel: answerModel
+          ? { providerID: ProviderID.make(answerModel.providerID), modelID: ModelID.make(answerModel.modelID) }
+          : undefined,
+      })
+      log.info("Question policy set", { sessionID, entries: entries?.length ?? 0, hasModel: !!answerModel })
+      const result: typeof QuestionPolicySetResult.Type = { applied: true }
+      return result
+    })
+
+    const questionPolicyClear = Effect.fn("TestagentHttpApi.questionPolicyClear")(function* (ctx: {
+      payload: typeof QuestionPolicyClearPayload.Type
+    }) {
+      QuestionPolicy.clear(ctx.payload.sessionID)
+      log.info("Question policy cleared", { sessionID: ctx.payload.sessionID })
+      return true
+    })
+    // testagent_change end
+
     // testagent_change start - web UI 分享链接所需凭据（与 extension 的 share-link.ts 算法一致）
     const serverAuth = Effect.fn("TestagentHttpApi.serverAuth")(function* () {
       const password = process.env["OPENCODE_SERVER_PASSWORD"]
@@ -227,5 +259,7 @@ export const testagentHandlers = HttpApiBuilder.group(RootHttpApi, "testagent", 
       .handle("agentOverrideClear", agentOverrideClear) // testagent_change
       .handle("yoloSet", yoloSet) // testagent_change
       .handle("yoloGet", yoloGet) // testagent_change
+      .handle("questionPolicySet", questionPolicySet) // testagent_change
+      .handle("questionPolicyClear", questionPolicyClear) // testagent_change
   }),
 )
