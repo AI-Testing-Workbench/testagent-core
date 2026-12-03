@@ -43,6 +43,7 @@ import {
   modelOutputAbnormal, // testagent_change
   modelColonTerminated, // testagent_change
   modelAbnormalRecovery, // testagent_change
+  modelInvalidJsonHint, // testagent_change
 } from "@opencode-ai/core/effect/observability" // testagent_change
 
 const DOOM_LOOP_THRESHOLD = 3
@@ -584,23 +585,73 @@ export const layer: Layer.Layer<
             
             // testagent_change start - 检测存在 invalid 工具且 finish_reason 为 length 或 stop 的情况
             // 当存在 invalid 工具调用（AI SDK 的 experimental_repairToolCall 将参数验证失败转换为此特殊工具），
-            // 并且 finish_reason 为 "length" 或 "stop" 时，应该停止循环而不是继续，避免无限重试相同的失败调用。
+            // 并且 finish_reason 为 "length" 或 "stop" 时：
+            // - state.input.error 以 "Invalid input for tool ${tool}: JSON parsing failed:" 开头：提示模型后继续
+            //   finish_reason 为 length 或 error 长度 > 2000：内容过长/生成中断
+            //   否则：格式错误或异常中断
+            // - 其它校验失败：停止循环，避免无限重试相同的失败调用
             if (value.finishReason === "length" || value.finishReason === "stop") {
               const parts = MessageV2.parts(ctx.assistantMessage.id)
-              const hasInvalidTools = parts.some(
-                (p) => p.type === "tool" && p.tool === "invalid",
-              )
-              if (hasInvalidTools) {
-                // 记录 invalid tools 检测统计到 metric
+              const invalid = parts.filter((p): p is MessageV2.ToolPart => p.type === "tool" && p.tool === "invalid")
+              if (invalid.length > 0) {
                 yield* Metric.update(Metric.withAttributes(modelOutputAbnormal, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
-                
-                if (!ctx.assistantMessage.error) {
-                  ctx.assistantMessage.error = {
-                    name: "UnknownError" as const,
-                    data: { message: `检测到模型侧输出状态异常【${value.finishReason}】，为防止死循环已自动停止。建议：更换模型进行重试。` },
+                const parsed = invalid.filter((part) => {
+                  const tool = part.state.input.tool
+                  const error = part.state.input.error
+                  return (
+                    typeof tool === "string" &&
+                    typeof error === "string" &&
+                    error.startsWith(`Invalid input for tool ${tool}: JSON parsing failed:`)
+                  )
+                })
+                if (parsed.length === 0) {
+                  if (!ctx.assistantMessage.error) {
+                    ctx.assistantMessage.error = {
+                      name: "UnknownError" as const,
+                      data: { message: `检测到模型侧输出状态异常【${value.finishReason}】，为防止死循环已自动停止。建议：更换模型进行重试。` },
+                    }
                   }
+                  ctx.blocked = true
+                } else {
+                  yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
+                  yield* Effect.forEach(
+                    parsed,
+                    (part) => {
+                      const prev = typeof part.state.input.error === "string" ? part.state.input.error : ""
+                      const hint =
+                        value.finishReason === "length" || prev.length > 2000
+                          ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整，请改变策略进行简化输出或分批处理。"
+                          : "本轮输出的工具调用 JSON 无法解析，可能存在格式错误或生成过程中异常中断。请改变策略请确保所有括号、引号成对闭合；如果内容较长，请简化输出或分批处理。"
+                      const state = part.state
+                      if (state.status === "completed") {
+                        if (state.output.includes(hint)) return Effect.void
+                        return session.updatePart({
+                          ...part,
+                          state: {
+                            ...state,
+                            output: `${state.output}\n${hint}`,
+                            input: {
+                              ...state.input,
+                              error: prev.includes(hint) ? prev : prev ? `${prev}\n${hint}` : hint,
+                            },
+                          },
+                        })
+                      }
+                      if (state.status === "error") {
+                        if (state.error.includes(hint)) return Effect.void
+                        return session.updatePart({
+                          ...part,
+                          state: {
+                            ...state,
+                            error: `${state.error}\n${hint}`,
+                          },
+                        })
+                      }
+                      return Effect.void
+                    },
+                    { discard: true },
+                  )
                 }
-                ctx.blocked = true
               }
             }
             // testagent_change end
