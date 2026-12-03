@@ -30,6 +30,7 @@ export const QuestionTool = Tool.define<typeof Parameters, Metadata, Question.Se
             sessionID: ctx.sessionID,
             questions: params.questions,
             tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
+            userMessageID: ctx.messages.findLast((m) => m.info.role === "user")?.info.id,
           })
 
           const formatted = params.questions

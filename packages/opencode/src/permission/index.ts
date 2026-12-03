@@ -55,6 +55,7 @@ export class Request extends Schema.Class<Request>("PermissionRequest")({
       callID: Schema.String,
     }),
   ),
+  userMessageID: Schema.optional(MessageID),
 }) {
   static readonly zod = zod(this)
 }

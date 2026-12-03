@@ -420,6 +420,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         sessionID: input.session.id,
         abort: options.abortSignal!,
         messageID: input.processor.message.id,
+        userMessageID: input.messages.findLast((m) => m.info.role === "user")?.info.id,
         callID: options.toolCallId,
         extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, promptOps },
         agent: input.agent.name,
@@ -444,6 +445,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               ...req,
               sessionID: input.session.id,
               tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+              userMessageID: input.messages.findLast((m) => m.info.role === "user")?.info.id,
               ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
             })
             .pipe(Effect.orDie),
@@ -688,6 +690,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               .ask({
                 ...req,
                 sessionID,
+                userMessageID: lastUser.id,
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
               .pipe(Effect.orDie),
