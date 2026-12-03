@@ -214,6 +214,37 @@ export const Info = Schema.Struct({
       ),
     }),
   ),
+  // testagent_change start - expose per-plugin injected capabilities (tools/skills) without persisting them
+  plugin_capabilities: Schema.optional(
+    Schema.mutable(
+      Schema.Array(
+        Schema.Struct({
+          spec: Schema.String,
+          tools: Schema.mutable(
+            Schema.Array(
+              Schema.Struct({
+                id: Schema.String,
+                description: Schema.String,
+              }),
+            ),
+          ),
+          skills: Schema.mutable(Schema.Array(Schema.String)),
+          agents: Schema.mutable(Schema.Array(Schema.String)),
+          hooks: Schema.mutable(Schema.Array(Schema.String)),
+          config_changes: Schema.mutable(
+            Schema.Array(
+              Schema.Struct({
+                path: Schema.String,
+                change: Schema.String,
+              }),
+            ),
+          ),
+          calls: Schema.Record(Schema.String, Schema.Number),
+        }),
+      ),
+    ),
+  ),
+  // testagent_change end
   // testagent_change start - plugin debug mode: when true, skip all plugin allowlist filtering
   plugin_debug: Schema.optional(Schema.Boolean).annotate({
     description:
@@ -223,6 +254,12 @@ export const Info = Schema.Struct({
   // testagent_change start - langfuse tracing toggle
   langfuse: Schema.optional(Schema.Boolean).annotate({
     description: "Enable or disable Langfuse tracing (default: true)",
+  }),
+  // testagent_change end
+  // testagent_change start - 全局 LLM 流式 chunk 超时(毫秒)
+  chunk_timeout: Schema.optional(NonNegativeInt).annotate({
+    description:
+      "Global default timeout in milliseconds between streamed LLM chunks. Applied when a provider does not set options.chunkTimeout. Default: 300000 (5 minutes). Set 0 to disable.",
   }),
   // testagent_change end
   // testagent_change start - goal plugin toggle
@@ -429,6 +466,17 @@ export type Info = DeepMutable<Schema.Schema.Type<typeof Info>> & {
     failed: { spec: string; error: string }[]
   }
   // testagent_change end
+  // testagent_change start - derived per-plugin capabilities (tools/skills injected by each plugin)
+  plugin_capabilities?: Array<{
+    spec: string
+    tools: Array<{ id: string; description: string }>
+    skills: string[]
+    agents: string[]
+    hooks: string[]
+    config_changes: Array<{ path: string; change: string }>
+    calls: Record<string, number>
+  }>
+  // testagent_change end
   // testagent_change start - plugin debug mode toggle
   plugin_debug?: boolean
   // testagent_change end
@@ -567,7 +615,14 @@ function patchJsonc(input: string, patch: unknown, path: string[] = []): string 
 }
 
 function writable(info: Info) {
-  const { plugin_origins: _plugin_origins, plugin_status: _plugin_status, ...next } = info
+  // testagent_change start - strip derived plugin state so it never persists
+  const {
+    plugin_origins: _plugin_origins,
+    plugin_status: _plugin_status,
+    plugin_capabilities: _plugin_capabilities,
+    ...next
+  } = info
+  // testagent_change end
   return next
 }
 
