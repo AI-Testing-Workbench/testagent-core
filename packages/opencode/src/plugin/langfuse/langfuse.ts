@@ -756,6 +756,16 @@ export function resolveRootSessionId(
   return ownerSessionId
 }
 
+/**
+ * 返回 sessionId 对应的 langfuse traceId（主 agent session 的第一条 user message ID）。
+ * 子 agent session 会沿 parent 链上溯到 root session，确保与 langfuse 实际记录的 traceId 一致。
+ * 续跑 / 无 user message 时 traceId 也能正确解析，不受 userMessageID 是否存在的影响。
+ */
+export function resolveTraceId(sessionId?: string): string | undefined {
+  const root = resolveRootSessionId(sessionId)
+  return root ? sessionToTrace.get(root) : undefined
+}
+
 function getTraceOwnerSessionId(sessionId?: string, traceId?: string): string | undefined {
   return (traceId ? traceBatches.get(traceId)?.sessionId : undefined) ?? resolveRootSessionId(sessionId)
 }

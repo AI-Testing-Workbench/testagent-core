@@ -1,4 +1,5 @@
 import path from "path"
+import { resolveTraceId } from "@/plugin/langfuse/langfuse"
 import { Effect, Schema } from "effect"
 import * as Tool from "./tool"
 import { Question } from "../question"
@@ -47,7 +48,7 @@ export const PlanExitTool = Tool.define(
               },
             ],
             tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
-            userMessageID: ctx.messages.findLast((m) => m.info.role === "user")?.info.id,
+            userMessageID: resolveTraceId(ctx.sessionID),
           })
 
           if (answers[0]?.[0] === "No") yield* new Question.RejectedError()
