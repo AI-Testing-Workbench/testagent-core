@@ -14737,6 +14737,9 @@
               },
               "agent_manager": {
                 "type": "boolean"
+              },
+              "replay": {
+                "type": "boolean"
               }
             },
             "additionalProperties": false

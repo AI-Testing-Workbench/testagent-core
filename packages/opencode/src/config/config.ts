@@ -403,6 +403,9 @@ export const Info = Schema.Struct({
       agent_manager: Schema.optional(Schema.Boolean).annotate({
         description: "Enable the Agent Manager feature for multi-session orchestration with git worktree isolation",
       }),
+      replay: Schema.optional(Schema.Boolean).annotate({
+        description: "Enable sidebar From here actions in a new worktree: call the model or replay recorded output",
+      }),
       // testagent_change end
     }),
   ),

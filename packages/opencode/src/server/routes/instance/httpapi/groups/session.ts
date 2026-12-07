@@ -119,7 +119,7 @@ const ReplayTurn = Schema.Struct({
 export const ReplayPayload = Schema.Struct({
   messageID: MessageID,
   partID: PartID,
-  mode: Schema.optional(Schema.Literals(["tools", "loop"])),
+  mode: Schema.optional(Schema.Literals(["tools", "loop", "live"])),
   script: Schema.optional(ReplayStep),
   scripts: Schema.optional(Schema.Array(ReplayStep)),
   turns: Schema.optional(Schema.Array(ReplayTurn)),
@@ -524,7 +524,7 @@ export const SessionApi = HttpApi.make("session")
             identifier: "session.replay",
             summary: "Replay a model step",
             description:
-              "Replay a recorded model step. Default mode re-runs tools without calling the LLM. Loop mode feeds recorded output through the real agent loop.",
+              "Replay a recorded model step. Default mode re-runs tools without calling the LLM. Loop mode feeds recorded output through the real agent loop. Live mode calls the real model from this step.",
           }),
         ),
         HttpApiEndpoint.post("materialize", SessionPaths.materialize, {

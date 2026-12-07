@@ -444,6 +444,10 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       params: { sessionID: SessionID }
       payload: typeof ReplayPayload.Type
     }) {
+      if (ctx.payload.mode === "live") {
+        log.info("live replay", { sessionID: ctx.params.sessionID })
+        return yield* promptSvc.loop({ sessionID: ctx.params.sessionID })
+      }
       if (ctx.payload.mode === "loop") {
         const first = ctx.payload.scripts ?? (ctx.payload.script ? [ctx.payload.script] : [])
         if (first.length === 0) throw new Error("loop replay requires a script")
