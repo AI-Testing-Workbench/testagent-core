@@ -1,4 +1,5 @@
 import { Effect, Metric, Schema } from "effect"
+import { resolveTraceId } from "@/plugin/langfuse/langfuse"
 import * as Tool from "./tool"
 import { Question } from "../question"
 import { Session } from "@/session/session"
@@ -30,7 +31,7 @@ export const QuestionTool = Tool.define<typeof Parameters, Metadata, Question.Se
             sessionID: ctx.sessionID,
             questions: params.questions,
             tool: ctx.callID ? { messageID: ctx.messageID, callID: ctx.callID } : undefined,
-            userMessageID: ctx.messages.findLast((m) => m.info.role === "user")?.info.id,
+            userMessageID: resolveTraceId(ctx.sessionID),
           })
 
           const formatted = params.questions

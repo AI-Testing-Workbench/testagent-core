@@ -1,5 +1,6 @@
 import path from "path"
 import os from "os"
+import { resolveTraceId } from "@/plugin/langfuse/langfuse"
 import * as EffectZod from "@/util/effect-zod"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
@@ -421,7 +422,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         sessionID: input.session.id,
         abort: options.abortSignal!,
         messageID: input.processor.message.id,
-        userMessageID: input.messages.findLast((m) => m.info.role === "user")?.info.id,
+        userMessageID: resolveTraceId(input.session.id),
         callID: options.toolCallId,
         extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, promptOps },
         agent: input.agent.name,
@@ -446,7 +447,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               ...req,
               sessionID: input.session.id,
               tool: { messageID: input.processor.message.id, callID: options.toolCallId },
-              userMessageID: input.messages.findLast((m) => m.info.role === "user")?.info.id,
+              userMessageID: resolveTraceId(input.session.id),
               ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
             })
             .pipe(Effect.orDie),
@@ -694,7 +695,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               .ask({
                 ...req,
                 sessionID,
-                userMessageID: lastUser.id,
+                userMessageID: resolveTraceId(sessionID),
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
               .pipe(Effect.orDie),
