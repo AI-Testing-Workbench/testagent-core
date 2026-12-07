@@ -8,6 +8,8 @@ import { Instance } from "../../src/project/instance"
 import { WithInstance } from "../../src/project/with-instance"
 import { Filesystem } from "@/util/filesystem"
 import { disposeAllInstances, provideInstance, tmpdir } from "../fixture/fixture"
+import { Global } from "@opencode-ai/core/global"
+import { Hash } from "@opencode-ai/core/util/hash"
 
 // Git always outputs /-separated paths internally. Snapshot.patch() joins them
 // with path.join (which produces \ on Windows) then normalizes back to /.
@@ -1600,4 +1602,43 @@ test("materialize rejects a missing snapshot tree", async () => {
       )
     },
   })
+}, 20000)
+
+test("materialize reads snapshot objects from sibling gitdirs when the primary copy is corrupt", async () => {
+  await using tmp = await bootstrap()
+  const target = `${tmp.path}-target`
+  await fs.mkdir(target)
+  const box: { peer?: string } = {}
+
+  try {
+    await WithInstance.provide({
+      directory: tmp.path,
+      fn: async () => {
+        const payload = `PEER-${Math.random().toString(36).slice(2)}`
+        await Filesystem.write(`${tmp.path}/keep.txt`, payload)
+        const before = await run(tmp.path, (snapshot) => snapshot.track())
+        expect(before).toBeTruthy()
+
+        const gitdir = path.join(Global.Path.data, "snapshot", Instance.project.id, Hash.fast(Instance.worktree))
+        const blob = (await $`git --git-dir=${gitdir} rev-parse ${before}:keep.txt`.text()).trim()
+        const loose = path.join(gitdir, "objects", blob.slice(0, 2), blob.slice(2))
+        expect(await fs.stat(loose).then(() => true).catch(() => false)).toBe(true)
+
+        box.peer = path.join(path.dirname(gitdir), "materialize-peer")
+        const dest = path.join(box.peer, "objects", blob.slice(0, 2), blob.slice(2))
+        await fs.mkdir(path.dirname(dest), { recursive: true })
+        await fs.mkdir(path.join(box.peer, "objects", "info"), { recursive: true })
+        await fs.mkdir(path.join(box.peer, "objects", "pack"), { recursive: true })
+        await fs.copyFile(loose, dest)
+        await fs.chmod(loose, 0o666)
+        await fs.writeFile(loose, "corrupt-snapshot-object")
+
+        await run(tmp.path, (snapshot) => snapshot.materialize(before!, target))
+        expect(await fs.readFile(`${target}/keep.txt`, "utf-8")).toBe(payload)
+      },
+    })
+  } finally {
+    await $`rm -rf ${target}`.quiet()
+    if (box.peer) await $`rm -rf ${box.peer}`.quiet()
+  }
 }, 20000)

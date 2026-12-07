@@ -309,15 +309,19 @@ export const layer: Layer.Layer<
             Effect.gen(function* () {
               if (!(yield* enabled())) return
               if (!(yield* exists(state.gitdir))) return
-              const result = yield* git(args(["gc", `--prune=${prune}`]), { cwd: state.directory })
-              if (result.code !== 0) {
-                log.warn("cleanup failed", {
-                  exitCode: result.code,
-                  stderr: result.stderr,
-                })
-                return
+              // testagent_change start - snapshot trees are dangling (hashes live in
+              // session JSON, not refs). `git gc --prune` repacks them and has
+              // corrupted packs on Windows, which breaks local replay materialize.
+              yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"])
+              const pack = path.join(state.gitdir, "objects", "pack")
+              const entries = yield* fs.readDirectoryEntries(pack).pipe(Effect.catch(() => Effect.succeed([])))
+              const stale = entries.filter((entry) => entry.type === "file" && entry.name.startsWith("tmp_pack_"))
+              if (!stale.length) return
+              for (const entry of stale) {
+                yield* remove(path.join(pack, entry.name))
               }
-              log.info("cleanup", { prune })
+              log.info("cleanup", { prune, tmp: stale.length })
+              // testagent_change end
             }),
           )
         })
@@ -338,6 +342,7 @@ export const layer: Layer.Layer<
                 yield* git(["--git-dir", state.gitdir, "config", "core.fsmonitor", "false"])
                 log.info("initialized")
               }
+              yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"]) // testagent_change
               // testagent_change start - add 失败时不要 write-tree。
               // 之前无论如何都会 write-tree，而 git add 失败后索引停留在旧状态，
               // write-tree 返回的是上一次的树哈希，快照会静默变成陈旧数据。
@@ -421,15 +426,21 @@ export const layer: Layer.Layer<
           return result.text.trim()
         })
 
+        const peers = Effect.fnUntraced(function* (gitdir: string) {
+          const root = path.dirname(gitdir)
+          const entries = yield* fs.readDirectoryEntries(root).pipe(Effect.catch(() => Effect.succeed([])))
+          return entries.flatMap((entry) => {
+            if (entry.type !== "directory") return []
+            const next = path.join(root, entry.name)
+            if (next === gitdir) return []
+            return [next]
+          })
+        })
+
         const locate = Effect.fnUntraced(function* (snapshot: string) {
           const got = yield* kind(state.gitdir, snapshot)
           if (got === "tree") return state.gitdir
-          const root = path.dirname(state.gitdir)
-          const entries = yield* fs.readDirectoryEntries(root).pipe(Effect.catch(() => Effect.succeed([])))
-          for (const entry of entries) {
-            if (entry.type !== "directory") continue
-            const candidate = path.join(root, entry.name)
-            if (candidate === state.gitdir) continue
+          for (const candidate of yield* peers(state.gitdir)) {
             const hit = yield* kind(candidate, snapshot)
             if (hit !== "tree") continue
             log.warn("snapshot found in sibling gitdir", { snapshot, gitdir: candidate, expected: state.gitdir })
@@ -446,48 +457,57 @@ export const layer: Layer.Layer<
               const gitdir = yield* locate(snapshot)
               yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
               const index = path.join(state.gitdir, "materialize.index")
+              const overlay = path.join(state.gitdir, "materialize.objects")
               yield* remove(index)
               yield* remove(`${index}.lock`)
+              yield* fs.ensureDir(path.join(overlay, "info")).pipe(Effect.orDie)
+              yield* fs.ensureDir(path.join(overlay, "pack")).pipe(Effect.orDie)
+              const dirs = [...(yield* peers(gitdir)), gitdir]
+              const alts = dirs.map((dir) => path.join(dir, "objects").replaceAll("\\", "/")).join("\n") + "\n"
+              yield* fs.writeFileString(path.join(overlay, "info", "alternates"), alts).pipe(Effect.orDie)
               const env = {
                 GIT_DIR: gitdir,
+                GIT_OBJECT_DIRECTORY: overlay,
                 GIT_WORK_TREE: target,
                 GIT_INDEX_FILE: index,
                 GIT_OPTIONAL_LOCKS: "0",
               }
-              log.info("materialize gitdir", { snapshot, target, gitdir })
+              log.info("materialize gitdir", { snapshot, target, gitdir, peers: dirs.length - 1 })
+              const fail = (stderr: string, code: unknown) => {
+                const text = stderr.trim() || String(code)
+                log.error("failed to materialize snapshot", {
+                  snapshot,
+                  target,
+                  gitdir,
+                  exitCode: code,
+                  stderr: text,
+                })
+                const packed = text.match(/packed object ([0-9a-f]{40})/i)?.[1]
+                if (packed) {
+                  throw new Error(`Snapshot pack corrupt (${packed.slice(0, 12)}). ${text}`)
+                }
+                throw new Error(`Failed to materialize snapshot ${snapshot} from ${gitdir}: ${text}`)
+              }
               return yield* Effect.gen(function* () {
                 const result = yield* git(
                   [...core, "read-tree", snapshot],
                   { cwd: gitdir, env },
                 )
-                if (result.code !== 0) {
-                  log.error("failed to materialize snapshot", {
-                    snapshot,
-                    target,
-                    gitdir,
-                    exitCode: result.code,
-                    stderr: result.stderr,
-                  })
-                  throw new Error(
-                    `Failed to materialize snapshot ${snapshot} from ${gitdir}: ${result.stderr.trim() || result.code}`,
-                  )
-                }
+                if (result.code !== 0) return fail(result.stderr, result.code)
                 const checkout = yield* git(
                   [...core, "checkout-index", "-a", "-f"],
                   { cwd: gitdir, env },
                 )
                 if (checkout.code === 0) return
-                log.error("failed to materialize snapshot", {
-                  snapshot,
-                  target,
-                  gitdir,
-                  exitCode: checkout.code,
-                  stderr: checkout.stderr,
-                })
-                throw new Error(
-                  `Failed to materialize snapshot ${snapshot} from ${gitdir}: ${checkout.stderr.trim() || checkout.code}`,
-                )
-              }).pipe(Effect.ensuring(remove(index).pipe(Effect.andThen(remove(`${index}.lock`)))))
+                return fail(checkout.stderr, checkout.code)
+              }).pipe(
+                Effect.ensuring(
+                  remove(index).pipe(
+                    Effect.andThen(remove(`${index}.lock`)),
+                    Effect.andThen(remove(path.join(overlay, "info", "alternates"))),
+                  ),
+                ),
+              )
             }),
           )
         })
