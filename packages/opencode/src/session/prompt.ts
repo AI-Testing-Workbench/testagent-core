@@ -1579,25 +1579,30 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
           
-          // testagent_change start - 检测模型 3 次返回相同内容（仅统计本轮 runLoop 产出）
-          // 连续：AAA；间隔：A_A_A（中间两次必须不同于 A）；ABCABA 两边都不命中
+          // testagent_change start - 检测模型重复输出（仅统计本轮 runLoop 产出）
+          // 连续：AAA；间隔：ABABAB（A 相同且 B 相同，A≠B）；A_A_A / ABCABA 不命中
           if (lastAssistantMsg && !lastAssistantMsg.info.summary && lastAssistantMsg.info.id !== dup.seen && step > 0) {
             dup.seen = lastAssistantMsg.info.id
             const next = stamp(lastAssistantMsg)
-            if (next) dup.stamps = [...dup.stamps, next].slice(-5)
+            if (next) dup.stamps = [...dup.stamps, next].slice(-6)
           }
           const current = dup.stamps.at(-1) ?? ""
           const recent3 = dup.stamps.slice(-3)
-          const recent5 = dup.stamps.slice(-5)
+          const recent6 = dup.stamps.slice(-6)
           const consecutive = !!current && recent3.length === 3 && recent3.every((item) => item === current)
+          const a = recent6[0] ?? ""
+          const b = recent6[1] ?? ""
           const spaced =
-            !!current &&
-            recent5.length === 5 &&
-            recent5[0] === current &&
-            recent5[2] === current &&
-            recent5[4] === current &&
-            recent5[1] !== current &&
-            recent5[3] !== current
+            !!a &&
+            !!b &&
+            a !== b &&
+            recent6.length === 6 &&
+            recent6[0] === a &&
+            recent6[2] === a &&
+            recent6[4] === a &&
+            recent6[1] === b &&
+            recent6[3] === b &&
+            recent6[5] === b
           const kind = consecutive ? "consecutive" : spaced ? "interval" : ""
           if (kind && lastAssistantMsg) {
             yield* Metric.update(
@@ -1610,7 +1615,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             yield* slog.warn(
               kind === "consecutive"
                 ? "检测到模型连续 3 次返回相同内容，注入续跑提示"
-                : "检测到模型间隔 3 次返回相同内容（A_A_A），注入续跑提示",
+                : "检测到模型间隔重复出现 ABABAB 模式，注入续跑提示",
               {
                 step,
                 kind,
@@ -1638,8 +1643,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               synthetic: true,
               text:
                 kind === "consecutive"
-                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数）。这说明当前策略无法推进任务。停止重复 —— 不要再用相同参数调用相同工具，换个思路：调整查询条件、尝试不同的工具、或直接用现有信息给出答复。"
-                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数）。这说明当前策略无法推进任务。停止重复 —— 不要再用相同参数调用相同工具，换个思路：调整查询条件、尝试不同的工具、或直接用现有信息给出答复。",
+                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。"
+                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。",
               metadata: { kind: "recovery", label: "陷入循环" },
             } satisfies MessageV2.TextPart)
             continue
