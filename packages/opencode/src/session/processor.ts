@@ -49,17 +49,15 @@ import {
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
 
-// testagent_change start - OPTIONAL guards for runaway streaming text.
-// Defaults mirror upstream: no limits. The guards only act when explicitly
-// enabled via env (values in MB): TESTAGENT_MAX_PART_MB caps a single text /
-// reasoning part, TESTAGENT_MAX_DISCARD_MB caps the overflow that keeps being
-// discarded (and force-ends the turn when exceeded).
-const CAP_MB = Number(process.env.TESTAGENT_MAX_PART_MB)
-const MAX_TEXT_PART = Number.isFinite(CAP_MB) && CAP_MB > 0 ? CAP_MB * 1024 * 1024 : Infinity
-const MAX_REASONING_PART = Number.isFinite(CAP_MB) && CAP_MB > 0 ? Math.max(1, CAP_MB / 2) * 1024 * 1024 : Infinity
-const DISCARD_MB = Number(process.env.TESTAGENT_MAX_DISCARD_MB)
-const MAX_DISCARDED =
-  Number.isFinite(DISCARD_MB) && DISCARD_MB > 0 ? DISCARD_MB * 1024 * 1024 : Infinity
+// testagent_change start - 流式文本失控兜底上限(单位 MB),默认开启。
+// 单 part 默认 16MB(模型 128k 输出约 1MB,8 倍余量),丢弃止损预算默认 256MB,
+// 超过即强制结束本轮。env TESTAGENT_MAX_PART_MB / TESTAGENT_MAX_DISCARD_MB
+// 可覆盖;设超大值等效于关闭。
+const CAP_MB = Math.max(1, Number(process.env.TESTAGENT_MAX_PART_MB) || 16)
+const MAX_TEXT_PART = CAP_MB * 1024 * 1024
+const MAX_REASONING_PART = Math.max(1, Math.floor(CAP_MB / 2)) * 1024 * 1024
+const DISCARD_MB = Math.max(1, Number(process.env.TESTAGENT_MAX_DISCARD_MB) || 256)
+const MAX_DISCARDED = DISCARD_MB * 1024 * 1024
 const TEXT_CAP_NOTE = `\n\n[输出超过 ${CAP_MB}MB 上限，已截断]`
 const REASONING_CAP_NOTE = `\n\n[思考内容超过 ${Math.max(1, CAP_MB / 2)}MB 上限，已截断]`
 // testagent_change end
@@ -927,7 +925,7 @@ export const layer: Layer.Layer<
                 const now = Date.now()
                 if (
                   now - ctx.lastPersistAt >= 30_000 &&
-                  ctx.currentText.text.length - ctx.lastPersistLen >= 32 * 1024 * 1024
+                  ctx.currentText.text.length - ctx.lastPersistLen >= 4 * 1024 * 1024
                 ) {
                   ctx.lastPersistAt = now
                   ctx.lastPersistLen = ctx.currentText.text.length

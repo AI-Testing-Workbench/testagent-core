@@ -198,15 +198,16 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       })
       // testagent_change end
       if (ctx.query.limit === undefined || ctx.query.limit === 0) {
-        const items = yield* session.messages({ sessionID: ctx.params.sessionID })
-        // testagent_change start - diagnose history session message loading
+        // testagent_change start - 全量加载改为单页有界读取:stream() 会把整会话
+        // 全部消息累积在内存再序列化,超大会话同样会 OOM;page 走 hydrate 的
+        // 单 part/整页预算兜底,峰值内存有界。取最近 1000 条消息。
+        const page = MessageV2.page({ sessionID: ctx.params.sessionID, limit: 1000 })
         log.info("messages loaded full", {
           sessionID: ctx.params.sessionID,
-          count: items.length,
+          count: page.items.length,
         })
+        return HttpServerResponse.jsonUnsafe(capParts(page.items))
         // testagent_change end
-        // testagent_change - return stored history as-is (capped text bodies); old sessions can contain legacy part shapes
-        return HttpServerResponse.jsonUnsafe(capParts(items))
       }
 
       const page = MessageV2.page({
