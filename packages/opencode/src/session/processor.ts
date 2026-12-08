@@ -49,6 +49,21 @@ import {
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
 
+// testagent_change start - OPTIONAL guards for runaway streaming text.
+// Defaults mirror upstream: no limits. The guards only act when explicitly
+// enabled via env (values in MB): TESTAGENT_MAX_PART_MB caps a single text /
+// reasoning part, TESTAGENT_MAX_DISCARD_MB caps the overflow that keeps being
+// discarded (and force-ends the turn when exceeded).
+const CAP_MB = Number(process.env.TESTAGENT_MAX_PART_MB)
+const MAX_TEXT_PART = Number.isFinite(CAP_MB) && CAP_MB > 0 ? CAP_MB * 1024 * 1024 : Infinity
+const MAX_REASONING_PART = Number.isFinite(CAP_MB) && CAP_MB > 0 ? Math.max(1, CAP_MB / 2) * 1024 * 1024 : Infinity
+const DISCARD_MB = Number(process.env.TESTAGENT_MAX_DISCARD_MB)
+const MAX_DISCARDED =
+  Number.isFinite(DISCARD_MB) && DISCARD_MB > 0 ? DISCARD_MB * 1024 * 1024 : Infinity
+const TEXT_CAP_NOTE = `\n\n[输出超过 ${CAP_MB}MB 上限，已截断]`
+const REASONING_CAP_NOTE = `\n\n[思考内容超过 ${Math.max(1, CAP_MB / 2)}MB 上限，已截断]`
+// testagent_change end
+
 export type Result = "compact" | "stop" | "continue" | "recovery" // testagent_change - recovery：注入用户消息后续跑（文本异常终止 / 工具 JSON 解析失败）
 
 export type Event = LLM.Event
@@ -96,6 +111,10 @@ interface ProcessorContext extends Input {
   snapshot: string | undefined
   blocked: boolean
   needsCompaction: boolean
+  textCapped: boolean // testagent_change - stop-loss flag for the streaming text caps below
+  discarded: number // testagent_change - bytes discarded past the streaming caps (stop-loss budget)
+  lastPersistAt: number // testagent_change - crash-resilience snapshot throttle
+  lastPersistLen: number // testagent_change - text length at the last snapshot
   currentText: MessageV2.TextPart | undefined
   reasoningMap: Record<string, MessageV2.ReasoningPart>
   tokenEstimates?: { system: number; messages: number; tools: number }
@@ -167,6 +186,10 @@ export const layer: Layer.Layer<
         snapshot: initialSnapshot,
         blocked: false,
         needsCompaction: false,
+        textCapped: false, // testagent_change
+        discarded: 0, // testagent_change
+        lastPersistAt: 0, // testagent_change
+        lastPersistLen: 0, // testagent_change
         currentText: undefined,
         reasoningMap: {},
         emitted: false, // testagent_change
@@ -334,15 +357,29 @@ export const layer: Layer.Layer<
 
           case "reasoning-delta":
             if (!(value.id in ctx.reasoningMap)) return
-            ctx.reasoningMap[value.id].text += value.text
-            if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
-            yield* session.updatePartDelta({
-              sessionID: ctx.reasoningMap[value.id].sessionID,
-              messageID: ctx.reasoningMap[value.id].messageID,
-              partID: ctx.reasoningMap[value.id].id,
-              field: "text",
-              delta: value.text,
-            })
+            // testagent_change start - cap runaway reasoning text (OOM guard)
+            {
+              if (ctx.reasoningMap[value.id].text.length >= MAX_REASONING_PART) {
+                // Same policy as text: discard overflow and let the turn finish.
+                ctx.discarded += value.text.length
+                if (ctx.discarded > MAX_DISCARDED) ctx.textCapped = true
+                return
+              }
+              const space = MAX_REASONING_PART - ctx.reasoningMap[value.id].text.length
+              const capped = value.text.length > space
+              const chunk = capped ? value.text.slice(0, space) + REASONING_CAP_NOTE : value.text
+              ctx.reasoningMap[value.id].text += chunk
+              if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
+              yield* session.updatePartDelta({
+                sessionID: ctx.reasoningMap[value.id].sessionID,
+                messageID: ctx.reasoningMap[value.id].messageID,
+                partID: ctx.reasoningMap[value.id].id,
+                field: "text",
+                delta: chunk,
+              })
+              // reasoning-end finalizes the part normally; overflow is discarded.
+            }
+            // testagent_change end
             return
 
           case "reasoning-end":
@@ -857,15 +894,48 @@ export const layer: Layer.Layer<
               kind: "text",
             })
             // testagent_change end
-            ctx.currentText.text += value.text
-            if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
-            yield* session.updatePartDelta({
-              sessionID: ctx.currentText.sessionID,
-              messageID: ctx.currentText.messageID,
-              partID: ctx.currentText.id,
-              field: "text",
-              delta: value.text,
-            })
+            // testagent_change start - cap runaway streaming text so a single part cannot OOM the server
+            {
+              if (ctx.currentText.text.length >= MAX_TEXT_PART) {
+                // Discard the overflow but keep consuming the stream so legitimate
+                // turns still finish naturally; only a pathologically long tail
+                // trips the stop-loss.
+                ctx.discarded += value.text.length
+                if (ctx.discarded > MAX_DISCARDED) ctx.textCapped = true
+                return
+              }
+              const room = MAX_TEXT_PART - ctx.currentText.text.length
+              const capped = value.text.length > room
+              const piece = capped ? value.text.slice(0, room) + TEXT_CAP_NOTE : value.text
+              ctx.currentText.text += piece
+              if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
+              yield* session.updatePartDelta({
+                sessionID: ctx.currentText.sessionID,
+                messageID: ctx.currentText.messageID,
+                partID: ctx.currentText.id,
+                field: "text",
+                delta: piece,
+              })
+              // testagent_change start - crash resilience: persist a snapshot
+              // periodically so a mid-stream process death (OOM) does not lose
+              // everything streamed so far. Parts are otherwise written only at
+              // text-start/text-end, leaving history empty after a crash.
+              {
+                const now = Date.now()
+                if (
+                  now - ctx.lastPersistAt >= 10_000 &&
+                  ctx.currentText.text.length - ctx.lastPersistLen >= 1_048_576
+                ) {
+                  ctx.lastPersistAt = now
+                  ctx.lastPersistLen = ctx.currentText.text.length
+                  yield* session.updatePart(ctx.currentText)
+                }
+              }
+              // testagent_change end
+              // The part stays open: text-end finalizes it normally and lets the
+              // turn continue; the overflow is simply not retained or broadcast.
+            }
+            // testagent_change end
             return
 
           case "text-end":
@@ -1086,7 +1156,7 @@ export const layer: Layer.Layer<
 
                 return handleEvent(event)
               }),
-              Stream.takeUntil(() => ctx.needsCompaction),
+              Stream.takeUntil(() => ctx.needsCompaction || ctx.textCapped), // testagent_change - stop-loss on runaway output
               Stream.runDrain,
             )
 
@@ -1197,7 +1267,12 @@ export const layer: Layer.Layer<
             return "compact"
           }
           if (ctx.needsRecovery) return "recovery" // testagent_change - 需要注入用户消息续跑
-          if (ctx.blocked || ctx.assistantMessage.error) {
+          // testagent_change - textCapped: the streaming caps cut this turn short on
+          // purpose. Returning "continue" would make the agent re-request the LLM
+          // against the same runaway source, appending a capped part to the history
+          // on every attempt until the growing history (re-serialized per request)
+          // OOMs the server. End the turn instead.
+          if (ctx.blocked || ctx.assistantMessage.error || ctx.textCapped) {
             ToolGap.reset(ctx.sessionID)
             return "stop"
           }
