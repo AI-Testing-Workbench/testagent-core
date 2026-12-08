@@ -15,6 +15,7 @@ import { eq } from "drizzle-orm"
 import { inArray } from "drizzle-orm"
 import { lt } from "drizzle-orm"
 import { or } from "drizzle-orm"
+import { sql } from "drizzle-orm" // testagent_change
 import { MessageTable, PartTable, SessionTable } from "./session.sql"
 import * as ProviderError from "@/provider/error"
 import { iife } from "@/util/iife"
@@ -696,6 +697,73 @@ const part = (row: typeof PartTable.$inferSelect) =>
 const older = (row: Cursor) =>
   or(lt(MessageTable.time_created, row.time), and(eq(MessageTable.time_created, row.time), lt(MessageTable.id, row.id)))
 
+// testagent_change start - 历史加载兜底:单个 part 超过上限、或整页累计超过预算时,
+// 不整块读入内存,用占位文本替代显示,保证打开超大会话不会把服务端 OOM。
+// 原始数据仍完整保留在库中,env 可覆盖(单位 MB)。
+const LOAD_MB = Math.max(1, Number(process.env.TESTAGENT_MAX_LOAD_PART_MB) || 16)
+const LOAD_CAP = LOAD_MB * 1024 * 1024
+const PAGE_MB = Math.max(1, Number(process.env.TESTAGENT_MAX_LOAD_PAGE_MB) || 64)
+const PAGE_CAP = PAGE_MB * 1024 * 1024
+
+function stub(
+  row: { id: string; messageID: string; sessionID: string; size: number },
+  head: string,
+  oversize: boolean,
+): Part {
+  const kind = /"type"\s*:\s*"([^"]+)"/.exec(head)?.[1] ?? "内容"
+  const tool = /"tool"\s*:\s*"([^"]+)"/.exec(head)?.[1]
+  const mb = Math.ceil(row.size / 1024 / 1024)
+  const why = oversize ? `内容过大(${mb}MB)` : `本页历史累计超过 ${PAGE_MB}MB 预算`
+  return {
+    id: row.id,
+    messageID: row.messageID,
+    sessionID: row.sessionID,
+    type: "text",
+    text: `[${tool ? `工具 ${tool} 的 ${kind}` : kind}${why},为保护内存已省略显示,数据仍完整保留在库中]`,
+  } as Part
+}
+
+function shrink(next: Part): Part {
+  // truncate large outputs when loading history:
+  // If output was already truncated and saved to file, further reduce the preview
+  // to avoid memory/performance issues when loading history
+  if (next.type === "tool" && next.state?.status === "completed") {
+    const state = next.state as Record<string, unknown>
+    const metadata = state.metadata as Record<string, unknown> | undefined
+    if (metadata?.truncated === true && typeof metadata.outputPath === "string") {
+      const output = state.output
+      if (typeof output === "string" && output.length > 2000) {
+        // Keep first 10 lines of preview + hint section
+        const lines = output.split("\n")
+        const preview = lines.slice(0, 10).join("\n")
+
+        // Find the hint section
+        const hintStartIndex = lines.findIndex(
+          (line) =>
+            line.includes("Full output saved to:") ||
+            line.includes("Use Grep to search") ||
+            line.includes("Use the Task tool"),
+        )
+
+        if (hintStartIndex !== -1) {
+          // Find the end of the hint block (usually ends with the file path)
+          let hintEndIndex = hintStartIndex
+          for (let i = hintStartIndex + 1; i < lines.length && i < hintStartIndex + 5; i++) {
+            if (lines[i].trim().length > 0) hintEndIndex = i
+            else break
+          }
+          // Extract hint section
+          const hint = lines.slice(hintStartIndex, hintEndIndex + 1).join("\n")
+          state.output = `${preview}\n......\n${hint}`
+        }
+        // If hint not found, it means the format is unexpected - just truncate
+        // to avoid loading huge content. This shouldn't happen in normal cases.
+      }
+    }
+  }
+  return next
+}
+
 function hydrate(rows: (typeof MessageTable.$inferSelect)[]) {
   const ids = rows.map((row) => row.id)
   // testagent_change start - diagnose history session message loading
@@ -706,74 +774,77 @@ function hydrate(rows: (typeof MessageTable.$inferSelect)[]) {
   // testagent_change end
   const partByMessage = new Map<string, Part[]>()
   if (ids.length > 0) {
-    const partRows = Database.use((db) =>
+    // testagent_change start - 先只查长度,超大 part 不进入 JSON 解析路径
+    const metas = Database.use((db) =>
       db
-        .select()
+        .select({
+          id: PartTable.id,
+          messageID: PartTable.message_id,
+          sessionID: PartTable.session_id,
+          size: sql<number>`length(${PartTable.data})`,
+        })
         .from(PartTable)
         .where(inArray(PartTable.message_id, ids))
         .orderBy(PartTable.message_id, PartTable.id)
         .all(),
     )
-    // testagent_change start - diagnose history session message loading
-    const sample = partRows.slice(0, 30).map((row) => {
-      const data = row.data as Record<string, unknown>
-      const state = data.state as Record<string, unknown> | undefined
-      return {
-        id: row.id,
-        messageID: row.message_id,
-        type: data.type,
-        status: state?.status,
+    const big = new Map<PartID, boolean>()
+    let budget = PAGE_CAP
+    for (let i = metas.length - 1; i >= 0; i--) {
+      const row = metas[i]
+      if (row.size > LOAD_CAP || budget - row.size < 0) {
+        big.set(row.id, row.size > LOAD_CAP)
+        continue
       }
-    })
-    log.info("hydrate parts", {
-      messageCount: ids.length,
-      partCount: partRows.length,
-      sample,
-    })
-    // testagent_change end
-    for (const row of partRows) {
-      const next = part(row)
-      // testagent_change start - truncate large outputs when loading history
-      // If output was already truncated and saved to file, further reduce the preview
-      // to avoid memory/performance issues when loading history
-      if (next.type === "tool" && next.state?.status === "completed") {
-        const state = next.state as Record<string, unknown>
-        const metadata = state.metadata as Record<string, unknown> | undefined
-        if (metadata?.truncated === true && typeof metadata.outputPath === "string") {
-          const output = state.output
-          if (typeof output === "string" && output.length > 2000) {
-            // Keep first 10 lines of preview + hint section
-            const lines = output.split("\n")
-            const preview = lines.slice(0, 10).join("\n")
-            
-            // Find the hint section
-            const hintStartIndex = lines.findIndex((line) => 
-              line.includes("Full output saved to:") || 
-              line.includes("Use Grep to search") ||
-              line.includes("Use the Task tool")
-            )
-            
-            if (hintStartIndex !== -1) {
-              // Find the end of the hint block (usually ends with the file path)
-              let hintEndIndex = hintStartIndex
-              for (let i = hintStartIndex + 1; i < lines.length && i < hintStartIndex + 5; i++) {
-                if (lines[i].trim().length > 0) hintEndIndex = i
-                else break
-              }
-              // Extract hint section
-              const hint = lines.slice(hintStartIndex, hintEndIndex + 1).join("\n")
-              state.output = `${preview}\n......\n${hint}`
-            }
-            // If hint not found, it means the format is unexpected - just truncate
-            // to avoid loading huge content. This shouldn't happen in normal cases.
-          }
-        }
-      }
-      // testagent_change end
-      const list = partByMessage.get(row.message_id)
-      if (list) list.push(next)
-      else partByMessage.set(row.message_id, [next])
+      budget -= row.size
     }
+    const oversize = [...big.keys()]
+    const small = metas.filter((row) => !big.has(row.id))
+    const map = new Map<string, Part>()
+    if (small.length > 0) {
+      const partRows = Database.use((db) =>
+        db
+          .select()
+          .from(PartTable)
+          .where(inArray(PartTable.id, small.map((row) => row.id)))
+          .orderBy(PartTable.message_id, PartTable.id)
+          .all(),
+      )
+      log.info("hydrate parts", { messageCount: ids.length, partCount: partRows.length })
+      for (const row of partRows) map.set(row.id, shrink(part(row)))
+    }
+    if (oversize.length > 0) {
+      const heads = Database.use((db) =>
+        db
+          .select({
+            id: PartTable.id,
+            head: sql<string>`substr(${PartTable.data}, 1, 4096)`,
+          })
+          .from(PartTable)
+          .where(inArray(PartTable.id, oversize))
+          .all(),
+      )
+      const headBy = new Map(heads.map((row) => [row.id, row.head]))
+      const sizeBy = new Map(metas.map((row) => [row.id, row.size]))
+      for (const row of metas) {
+        if (!big.has(row.id)) continue
+        map.set(row.id, stub(row, headBy.get(row.id) ?? "", big.get(row.id) === true))
+      }
+      log.warn("hydrate stubbed oversized parts", {
+        cap: LOAD_CAP,
+        pageCap: PAGE_CAP,
+        count: oversize.length,
+        sizes: oversize.map((id) => sizeBy.get(id)),
+      })
+    }
+    for (const row of metas) {
+      const next = map.get(row.id)
+      if (!next) continue
+      const list = partByMessage.get(row.messageID)
+      if (list) list.push(next)
+      else partByMessage.set(row.messageID, [next])
+    }
+    // testagent_change end
   }
 
   return rows.map((row) => ({
@@ -1080,6 +1151,40 @@ export function toModelMessages(
   return Effect.runPromise(toModelMessagesEffect(input, model, options).pipe(Effect.provide(EffectLogger.layer)))
 }
 
+// testagent_change start - 消息 info 兜底:info 里可能塞进巨型字段(如 provider
+// error 回显整个请求体),超大行不解析,用头部正则构造占位 info,防止打开会话 OOM。
+const INFO_MB = Math.max(1, Number(process.env.TESTAGENT_MAX_LOAD_INFO_MB) || 4)
+const INFO_CAP = INFO_MB * 1024 * 1024
+
+function stubInfo(
+  m: { id: string; session_id: string; time_created: number },
+  head: string,
+): (typeof MessageTable.$inferSelect)["data"] {
+  const grab = (k: string) => new RegExp(`"${k}":"([^"]*)"`).exec(head)?.[1]
+  const role = grab("role") === "user" ? "user" : "assistant"
+  const mb = `消息记录过大,为保护内存已省略显示,数据仍完整保留在库中`
+  const base = { id: m.id, sessionID: m.session_id, role, time: { created: m.time_created } }
+  if (role === "user")
+    return {
+      ...base,
+      agent: grab("agent") ?? "build",
+      model: { providerID: grab("providerID") ?? "", modelID: grab("model") ?? "" },
+    } as unknown as (typeof MessageTable.$inferSelect)["data"]
+  return {
+    ...base,
+    parentID: grab("parentID") ?? m.id,
+    modelID: grab("modelID") ?? "",
+    providerID: grab("providerID") ?? "",
+    mode: grab("agent") ?? "primary",
+    agent: grab("agent") ?? "build",
+    path: { cwd: "", root: "" },
+    cost: 0,
+    tokens: { input: 0, output: 0, reasoning: 0, cache: { read: 0, write: 0 } },
+    error: { name: "UnknownError", data: { message: mb } },
+  } as unknown as (typeof MessageTable.$inferSelect)["data"]
+}
+// testagent_change end
+
 export function page(input: { sessionID: SessionID; limit: number; before?: string }) {
   try {
     // testagent_change start - diagnose history session message loading
@@ -1093,23 +1198,28 @@ export function page(input: { sessionID: SessionID; limit: number; before?: stri
     const where = before
       ? and(eq(MessageTable.session_id, input.sessionID), older(before))
       : eq(MessageTable.session_id, input.sessionID)
-    const rows = Database.use((db) =>
+    // testagent_change start - 先只查 info 长度,超大行不整块读入
+    const metas = Database.use((db) =>
       db
-        .select()
+        .select({
+          id: MessageTable.id,
+          session_id: MessageTable.session_id,
+          time_created: MessageTable.time_created,
+          time_updated: MessageTable.time_updated,
+          size: sql<number>`length(${MessageTable.data})`,
+        })
         .from(MessageTable)
         .where(where)
         .orderBy(desc(MessageTable.time_created), desc(MessageTable.id))
         .limit(input.limit + 1)
         .all(),
     )
-    // testagent_change start - diagnose history session message loading
     log.info("page message rows", {
       sessionID: input.sessionID,
-      count: rows.length,
-      ids: rows.slice(0, 20).map((row) => row.id),
+      count: metas.length,
+      ids: metas.slice(0, 20).map((row) => row.id),
     })
-    // testagent_change end
-    if (rows.length === 0) {
+    if (metas.length === 0) {
       const row = Database.use((db) =>
         db.select({ id: SessionTable.id }).from(SessionTable).where(eq(SessionTable.id, input.sessionID)).get(),
       )
@@ -1125,9 +1235,45 @@ export function page(input: { sessionID: SessionID; limit: number; before?: stri
       }
     }
 
-    const more = rows.length > input.limit
-    const slice = more ? rows.slice(0, input.limit) : rows
-    const items = hydrate(slice)
+    const more = metas.length > input.limit
+    const slice = more ? metas.slice(0, input.limit) : metas
+    const byId = new Map<string, (typeof MessageTable.$inferSelect)>()
+    const fullIds = slice.filter((row) => row.size <= INFO_CAP).map((row) => row.id)
+    if (fullIds.length > 0) {
+      const rows = Database.use((db) =>
+        db.select().from(MessageTable).where(inArray(MessageTable.id, fullIds)).all(),
+      )
+      for (const row of rows) byId.set(row.id, row)
+    }
+    const huge = slice.filter((row) => row.size > INFO_CAP)
+    if (huge.length > 0) {
+      const heads = Database.use((db) =>
+        db
+          .select({
+            id: MessageTable.id,
+            head: sql<string>`substr(${MessageTable.data}, 1, 4096)`,
+          })
+          .from(MessageTable)
+          .where(inArray(MessageTable.id, huge.map((row) => row.id)))
+          .all(),
+      )
+      const headBy = new Map(heads.map((row) => [row.id, row.head]))
+      for (const row of huge)
+        byId.set(row.id, {
+          id: row.id,
+          session_id: row.session_id,
+          time_created: row.time_created,
+          time_updated: row.time_updated,
+          data: stubInfo(row, headBy.get(row.id) ?? ""),
+        })
+      log.warn("page stubbed oversized message infos", {
+        cap: INFO_CAP,
+        count: huge.length,
+        sizes: huge.map((row) => row.size),
+      })
+    }
+    const rows = slice.map((row) => byId.get(row.id)!)
+    const items = hydrate(rows)
     items.reverse()
     const tail = slice.at(-1)
     // testagent_change start - diagnose history session message loading
