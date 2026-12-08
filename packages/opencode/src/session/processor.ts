@@ -919,12 +919,15 @@ export const layer: Layer.Layer<
               // testagent_change start - crash resilience: persist a snapshot
               // periodically so a mid-stream process death (OOM) does not lose
               // everything streamed so far. Parts are otherwise written only at
-              // text-start/text-end, leaving history empty after a crash.
+              // text-start/text-end, leaving history empty after a crash. The
+              // thresholds are deliberately coarse: the DB write serializes the
+              // whole part synchronously, so persisting often would stall the
+              // event loop on pathological streams.
               {
                 const now = Date.now()
                 if (
-                  now - ctx.lastPersistAt >= 10_000 &&
-                  ctx.currentText.text.length - ctx.lastPersistLen >= 1_048_576
+                  now - ctx.lastPersistAt >= 30_000 &&
+                  ctx.currentText.text.length - ctx.lastPersistLen >= 32 * 1024 * 1024
                 ) {
                   ctx.lastPersistAt = now
                   ctx.lastPersistLen = ctx.currentText.text.length
