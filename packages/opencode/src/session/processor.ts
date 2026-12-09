@@ -100,6 +100,8 @@ interface ProcessorContext extends Input {
   reasoningMap: Record<string, MessageV2.ReasoningPart>
   tokenEstimates?: { system: number; messages: number; tools: number }
   streamStartTime?: number // testagent_change
+  llmElapsed: number // testagent_change - 纯 LLM 请求到响应累计，不含工具/权限/问题等待
+  llmActiveStart?: number // testagent_change - 当前 LLM 请求进行中的起点
   emitted: boolean // testagent_change - 本轮是否已流出可见输出（文本/推理/工具入参）
   needsRecovery: boolean // testagent_change - 需要注入用户消息后续跑
   recoveryText?: string // testagent_change - 注入用户消息续跑时使用的文案
@@ -171,7 +173,21 @@ export const layer: Layer.Layer<
         reasoningMap: {},
         emitted: false, // testagent_change
         needsRecovery: false, // testagent_change - 初始化恢复标记
+        llmElapsed: 0, // testagent_change
       }
+      // testagent_change start - LLM 计时：只累计请求到响应，工具执行/权限/问题等待期间暂停
+      const pauseLlm = () => {
+        if (ctx.llmActiveStart) {
+          ctx.llmElapsed += Date.now() - ctx.llmActiveStart
+          ctx.llmActiveStart = undefined
+        }
+        ctx.assistantMessage.time.llm = ctx.llmElapsed
+      }
+      const resumeLlm = () => {
+        if (ctx.llmActiveStart) return
+        ctx.llmActiveStart = Date.now()
+      }
+      // testagent_change end
       let aborted = false
       // testagent_change start - AI SDK may execute tools before tool-input-start
       // registers the part. Queue ctx.metadata / updateToolCall so sessionId is
@@ -421,6 +437,8 @@ export const layer: Layer.Layer<
           }
 
           case "tool-call": {
+            pauseLlm() // testagent_change - 模型已产出工具调用，之后为工具执行/权限等待
+            yield* session.updateMessage(ctx.assistantMessage)
             if (ctx.assistantMessage.summary) {
               throw new Error(`Tool call not allowed while generating summary: ${value.toolName}`)
             }
@@ -530,6 +548,7 @@ export const layer: Layer.Layer<
             throw value.error
 
           case "start-step":
+            resumeLlm() // testagent_change - 下一轮 LLM 请求开始
             if (!ctx.snapshot) ctx.snapshot = yield* snapshot.track()
             if (!ctx.assistantMessage.summary) {
               // TODO(v2): Temporary dual-write while migrating session messages to v2 events.
@@ -555,6 +574,7 @@ export const layer: Layer.Layer<
             return
 
           case "finish-step": {
+            pauseLlm() // testagent_change - 本轮模型响应结束
             const completedSnapshot = yield* snapshot.track()
             const usage = Session.getUsage({
               model: ctx.model,
@@ -899,6 +919,7 @@ export const layer: Layer.Layer<
             return
 
           case "finish":
+            pauseLlm() // testagent_change
             return
 
           default:
@@ -1052,6 +1073,7 @@ export const layer: Layer.Layer<
 
             // testagent_change start - Add stream timing logs
             ctx.streamStartTime = Date.now()
+            resumeLlm()
             let eventCount = 0
             let firstEventTime: number | undefined
             let ttftValue: number | undefined
@@ -1092,13 +1114,15 @@ export const layer: Layer.Layer<
 
             // testagent_change start - Log stream completion
             const totalElapsed = Date.now() - ctx.streamStartTime!
+            pauseLlm()
             slog.info("✅ Stream completed", {
               totalEvents: eventCount,
               totalElapsed: `${totalElapsed}ms`,
+              llmElapsed: `${ctx.llmElapsed}ms`,
               avgEventTime: eventCount > 0 ? `${(totalElapsed / eventCount).toFixed(2)}ms` : "N/A",
             })
-            // Record LLM stream duration on assistant message
-            ctx.assistantMessage.time.llm = totalElapsed
+            // Record pure LLM duration (request→response, excluding tool/permission/question wait)
+            ctx.assistantMessage.time.llm = ctx.llmElapsed
             yield* session.updateMessage(ctx.assistantMessage)
             // Report LLM duration metric
             yield* Metric.update(
@@ -1108,7 +1132,7 @@ export const layer: Layer.Layer<
                 providerID: streamInput.model.providerID,
                 messageID: ctx.assistantMessage.id,
               }),
-              totalElapsed / 1000,
+              ctx.llmElapsed / 1000,
             )
             if (ttftValue != null) {
               yield* Metric.update(
@@ -1133,8 +1157,8 @@ export const layer: Layer.Layer<
                 })
                 aborted = true
                 // testagent_change start - record partial LLM duration on interrupt
-                const partialElapsed = Date.now() - ctx.streamStartTime!
-                ctx.assistantMessage.time.llm = partialElapsed
+                pauseLlm()
+                ctx.assistantMessage.time.llm = ctx.llmElapsed
                 yield* session.updateMessage(ctx.assistantMessage)
                 // testagent_change end
                 if (!ctx.assistantMessage.error) {
