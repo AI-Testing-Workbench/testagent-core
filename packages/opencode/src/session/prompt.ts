@@ -442,9 +442,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               },
             }
           }),
-        ask: (req) => {
-          const asked = Date.now()
-          return permission
+        ask: (req) =>
+          permission
             .ask({
               ...req,
               sessionID: input.session.id,
@@ -453,10 +452,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
             })
             .pipe(
-              Effect.ensuring(PermissionWait.record(sessions.updateMessage, input.processor.message, asked)),
+              Effect.ensuring(PermissionWait.record(sessions.updateMessage, input.processor.message)),
               Effect.orDie,
-            )
-        },
+            ),
       })
 
       for (const item of yield* registry.tools({
@@ -696,9 +694,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 state: { ...part.state, ...val },
               } satisfies MessageV2.ToolPart)
             }),
-          ask: (req: any) => {
-            const asked = Date.now()
-            return permission
+          ask: (req: any) =>
+            permission
               .ask({
                 ...req,
                 sessionID,
@@ -706,10 +703,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
               .pipe(
-                Effect.ensuring(PermissionWait.record(sessions.updateMessage, assistantMessage, asked)),
+                Effect.ensuring(PermissionWait.record(sessions.updateMessage, assistantMessage)),
                 Effect.orDie,
-              )
-          },
+              ),
         })
         .pipe(
           Effect.catchCause((cause) => {

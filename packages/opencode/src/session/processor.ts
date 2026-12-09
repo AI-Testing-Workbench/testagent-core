@@ -487,7 +487,6 @@ export const layer: Layer.Layer<
             }
 
             const agent = yield* agents.get(ctx.assistantMessage.agent)
-            const asked = Date.now()
             yield* permission.ask({
               permission: "doom_loop",
               patterns: [value.toolName],
@@ -495,7 +494,7 @@ export const layer: Layer.Layer<
               metadata: { tool: value.toolName, input: value.input },
               always: [value.toolName],
               ruleset: agent.permission,
-            }).pipe(Effect.ensuring(PermissionWait.record(session.updateMessage, ctx.assistantMessage, asked)))
+            }).pipe(Effect.ensuring(PermissionWait.record(session.updateMessage, ctx.assistantMessage)))
             return
           }
 
