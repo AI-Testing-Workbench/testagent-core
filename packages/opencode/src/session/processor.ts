@@ -22,6 +22,7 @@ import * as Log from "@opencode-ai/core/util/log"
 import * as Latency from "@/testagent/latency" // testagent_change - 链路探针
 import * as SnapshotStats from "@/testagent/snapshot-stats" // testagent_change - snapshot 指标
 import * as ToolGap from "@/testagent/tool-gap" // testagent_change - 工具完成→下一轮 LLM 请求间隙
+import { PermissionWait } from "@/testagent/permission-wait" // testagent_change - 权限等待落盘
 import { isRecord } from "@/util/record"
 import { EventV2 } from "@/v2/event"
 import { SessionEvent } from "@/v2/session-event"
@@ -486,6 +487,7 @@ export const layer: Layer.Layer<
             }
 
             const agent = yield* agents.get(ctx.assistantMessage.agent)
+            const asked = Date.now()
             yield* permission.ask({
               permission: "doom_loop",
               patterns: [value.toolName],
@@ -493,7 +495,7 @@ export const layer: Layer.Layer<
               metadata: { tool: value.toolName, input: value.input },
               always: [value.toolName],
               ruleset: agent.permission,
-            })
+            }).pipe(Effect.ensuring(PermissionWait.record(session.updateMessage, ctx.assistantMessage, asked)))
             return
           }
 

@@ -56,6 +56,7 @@ const RESUME_WAIT = 2_000
 import { Sheet } from "@/testagent/sheet"
 import { Doc } from "@/testagent/doc"
 import * as ToolGap from "@/testagent/tool-gap" // testagent_change - 工具完成→下一轮 LLM 请求间隙
+import { PermissionWait } from "@/testagent/permission-wait" // testagent_change - 权限等待落盘
 // testagent_change end
 import { SessionStatus, type IdleReason } from "./status"
 import { LLM } from "./llm"
@@ -441,8 +442,9 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               },
             }
           }),
-        ask: (req) =>
-          permission
+        ask: (req) => {
+          const asked = Date.now()
+          return permission
             .ask({
               ...req,
               sessionID: input.session.id,
@@ -450,7 +452,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               userMessageID: resolveTraceId(input.session.id),
               ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
             })
-            .pipe(Effect.orDie),
+            .pipe(
+              Effect.ensuring(PermissionWait.record(sessions.updateMessage, input.processor.message, asked)),
+              Effect.orDie,
+            )
+        },
       })
 
       for (const item of yield* registry.tools({
@@ -690,15 +696,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 state: { ...part.state, ...val },
               } satisfies MessageV2.ToolPart)
             }),
-          ask: (req: any) =>
-            permission
+          ask: (req: any) => {
+            const asked = Date.now()
+            return permission
               .ask({
                 ...req,
                 sessionID,
                 userMessageID: resolveTraceId(sessionID),
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
-              .pipe(Effect.orDie),
+              .pipe(
+                Effect.ensuring(PermissionWait.record(sessions.updateMessage, assistantMessage, asked)),
+                Effect.orDie,
+              )
+          },
         })
         .pipe(
           Effect.catchCause((cause) => {

@@ -81,8 +81,10 @@ export const layer = Layer.effect(
             let waitTime = 0
             try {
               const msgs = MessageV2.page({ sessionID, limit: 500 })
+              let perm = 0
               for (const m of msgs.items) {
                 if (m.info.role !== "assistant") continue
+                perm += m.info.time.permissionWait ?? 0
                 for (const p of m.parts) {
                   if (p.type === "tool" && (p.tool === "question" || p.tool === "invalid")) {
                     if (p.state.status === "completed" && "time" in p.state && p.state.time?.start && p.state.time?.end) {
@@ -91,10 +93,11 @@ export const layer = Layer.effect(
                   }
                 }
               }
+              waitTime += perm || getPermissionWaitTotal(sessionID)
             } catch {
               // db not ready or no messages — waitTime stays 0
+              waitTime += getPermissionWaitTotal(sessionID)
             }
-            waitTime += getPermissionWaitTotal(sessionID)
             waitTime /= 1000
             const actualTime = Math.max(0, elapsed / 1000 - waitTime)
             yield* Metric.update(
