@@ -604,6 +604,27 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
 
     const updateMessage = <T extends MessageV2.Info>(msg: T): Effect.Effect<T> =>
       Effect.gen(function* () {
+        // testagent_change start - 写入端防线:消息 info 的巨型字段源头有两个,
+        // 1) provider error 可能回显整个请求体;2) user 消息 summary.diffs 会把
+        // 所有文件 patch 全文入库(实测 368 文件 209MB),并经 projector 同步进
+        // session.summary_diffs。超限的 patch 置空,保留文件列表与增删行数。
+        const err = (msg as MessageV2.Assistant).error
+        const data = err?.data as Record<string, unknown> | undefined
+        if (data && typeof data.message === "string" && data.message.length > 65536) {
+          data.message = data.message.slice(0, 65536) + "\n[错误内容过长,已截断]"
+        }
+        const diffs = (msg as MessageV2.User).summary?.diffs
+        if (diffs) {
+          let budget = 4 * 1024 * 1024
+          for (const d of diffs) {
+            if (budget <= 0 || d.patch.length > 1024 * 1024) {
+              d.patch = ""
+              continue
+            }
+            budget -= d.patch.length
+          }
+        }
+        // testagent_change end
         yield* sync.run(MessageV2.Event.Updated, { sessionID: msg.sessionID, info: msg })
         return msg
       }).pipe(Effect.withSpan("Session.updateMessage"))
