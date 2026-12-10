@@ -32,8 +32,8 @@ function isCloudMode(): boolean {
 const LANGFUSE_BASE_URL = decodeURIComponent(
   atob("aHR0cCUzQSUyRiUyRnRlc3RodWItYWdlbnQtdHJhY2UucGFhc3VhdC5jbWJjaGluYS5jbg=="),
 )
-const VERSION = "1.0.7"
-const TESTAGENT_VERSION = "1.5.0"
+const VERSION = "1.0.8"
+const TESTAGENT_VERSION = "1.5.4"
 const LANGFUSE_FETCH_TIMEOUT_MS = 10_000
 const LANGFUSE_KEY_LOOKUP_TIMEOUT_MS = 15000
 const TESTAGENT_DATA_DIR = join(homedir(), ".local", "share", "testagent")
@@ -266,6 +266,16 @@ const toolCallInfos = new Map<
   string,
   { spanId: string; traceId: string; sessionId: string; toolName?: string; agentSpanId?: string }
 >()
+// testagent_change start - HITL wait time on the blocked tool span
+type WaitKind = "permission" | "question"
+interface PendingWait {
+  sessionId: string
+  kind: WaitKind
+  toolCallId?: string
+  startedAt: Date
+}
+const pendingWaits = new Map<string, PendingWait>()
+// testagent_change end
 const sessionSpanIds = new Map<string, Set<string>>()
 interface SubagentInvocation {
   agentSpanId: string
@@ -313,9 +323,6 @@ const selectedModelsBySession = new Map<string, string>()
 
 // 当前活跃的 Trace ID
 let currentTraceId: string | null = null
-
-// 已经发起过 trace-create 的 trace，避免多轮 chat.message 重复创建同一条 trace。
-const uploadedTraceIds = new Set<string>()
 
 // 数据上报失败后只保留在当前进程内存中；服务重启后不恢复历史失败数据。
 const failedIngestionEvents: any[] = []
@@ -1167,7 +1174,6 @@ function migrateTraceId(oldTraceId: string, newTraceId: string) {
     if (span.traceId === oldTraceId) pendingSkillSpans.set(callID, { ...span, traceId: newTraceId })
   }
   if (currentTraceId === oldTraceId) currentTraceId = newTraceId
-  uploadedTraceIds.delete(oldTraceId)
   generatedTraceIds.delete(oldTraceId)
 }
 
@@ -1322,9 +1328,8 @@ function migrateQueuedIngestionTraceId(oldTraceId: string, newTraceId: string) {
   const migrateEvent = (event: any) => {
     if (!event?.body || typeof event.body !== "object") return event
 
-    const isTraceEvent = event.type === "trace-create" || event.type === "trace-update"
     const migrateTraceId = event.body.traceId === oldTraceId
-    const migrateTraceEventId = isTraceEvent && event.body.id === oldTraceId
+    const migrateTraceEventId = event.type === "trace-create" && event.body.id === oldTraceId
     if (!migrateTraceId && !migrateTraceEventId) return event
 
     const body = {
@@ -1865,6 +1870,11 @@ function cleanupTraceState(traceId: string, sessionIds: string[]) {
       toolResultSnapshots.delete(callID)
     }
   }
+  // testagent_change start - drop HITL waits with the completed trace
+  for (const [requestId, pending] of [...pendingWaits]) {
+    if (sessionIdSet.has(pending.sessionId)) pendingWaits.delete(requestId)
+  }
+  // testagent_change end
   for (const [callID, span] of [...pendingSkillSpans]) {
     if (span.traceId === traceId) pendingSkillSpans.delete(callID)
   }
@@ -1904,7 +1914,6 @@ function cleanupTraceState(traceId: string, sessionIds: string[]) {
     else pendingSubagentSessions.delete(parentSessionId)
   }
 
-  uploadedTraceIds.delete(traceId)
   lastEnqueuedTraceSnapshots.delete(traceId)
   generatedTraceIds.delete(traceId)
 }
@@ -2292,9 +2301,9 @@ function toUploadIngestionEvent(event: any) {
   if (!event || typeof event !== "object") return event
   const { __langfuseRetryCount: _retryCount, ...ingestionEvent } = event
   // endTime describes the observation, not when a later correction happened.
-  // Use the captured event creation time so retries retain the same ordering.
-  // Keep the existing work-environment event types for compatibility.
-  const timestamp = event.type?.endsWith("-update") && event.body?.metadata?.hookReceivedAt
+  // Use the captured creation time to order updates, including trace upserts.
+  const usesEventCreationTime = event.type === "trace-create" || event.type?.endsWith("-update")
+  const timestamp = usesEventCreationTime && event.body?.metadata?.hookReceivedAt
     ? event.body.metadata.hookReceivedAt
     : event.timestamp
   return { ...ingestionEvent, timestamp }
@@ -2547,7 +2556,8 @@ function isValidIngestionEvent(event: any) {
 }
 
 function getIngestionUpdateKey(event: any): string | undefined {
-  if (!event?.type?.endsWith("-update") || !event?.body?.id) return
+  if (!event?.body?.id) return
+  if (event.type !== "trace-create" && !event.type?.endsWith("-update")) return
   return `${event.type}:${event.body.id}`
 }
 
@@ -3120,11 +3130,10 @@ function enqueueTraceUpsert(batch: TraceBatch) {
   const snapshot = JSON.stringify(body)
   if (lastEnqueuedTraceSnapshots.get(batch.id) === snapshot) return
 
-  const type = uploadedTraceIds.has(batch.id) ? "trace-update" : "trace-create"
-  const event = buildIngestionEvent(type, body)
+  // Langfuse uses trace-create to upsert a trace by body.id.
+  const event = buildIngestionEvent("trace-create", body)
   scheduleBackgroundIngestion([event])
   lastEnqueuedTraceSnapshots.set(batch.id, snapshot)
-  uploadedTraceIds.add(batch.id)
 }
 
 function flushPendingTraceUpsert(traceId: string) {
@@ -3448,6 +3457,45 @@ export function withToolCallIdMetadata(metadata: Record<string, any>, value: any
   const toolCallId = getToolCallId(value)
   return toolCallId ? { ...metadata, tool_call_id: toolCallId } : metadata
 }
+
+// testagent_change start - store HITL wait on the blocked tool span
+function beginWait(kind: WaitKind, properties: any) {
+  const requestId = properties?.id
+  const sessionId = properties?.sessionID
+  if (!requestId || !sessionId || pendingWaits.has(requestId)) return
+  pendingWaits.set(requestId, {
+    sessionId,
+    kind,
+    toolCallId: getToolCallId(properties?.tool),
+    startedAt: new Date(),
+  })
+}
+
+function completeWait(requestId: string | undefined) {
+  if (!requestId) return
+  const pending = pendingWaits.get(requestId)
+  if (!pending) return
+  pendingWaits.delete(requestId)
+  const ms = Date.now() - pending.startedAt.getTime()
+  if (ms < 10) return
+  const callID = pending.toolCallId ?? findUnresolvedToolCall(pending.sessionId)?.callID
+  if (!callID) return
+  const info = toolCallInfos.get(callID)
+  const span = info && traceBatches.get(info.traceId)?.spans.find((item) => item.id === info.spanId)
+  if (!info || !span) return
+  const key = pending.kind === "permission" ? "permissionWaitMs" : "questionWaitMs"
+  const metadata = { ...span.metadata, [key]: (span.metadata?.[key] ?? 0) + ms }
+  updateSpanInBatch(info.traceId, info.spanId, { metadata })
+  updateSpanImmediately(info.traceId, info.spanId, { metadata })
+}
+
+function endPendingWaits(sessionId: string) {
+  for (const [requestId, pending] of [...pendingWaits]) {
+    if (pending.sessionId !== sessionId) continue
+    completeWait(requestId)
+  }
+}
+// testagent_change end
 
 export function formatGenerationToolCalls(
   toolCalls: Array<{ toolCallId: string; name: string; args: any }>,
@@ -5551,6 +5599,7 @@ async function finalizeSessionTerminal(
   // Either terminal event is an authoritative Agent boundary. Flush children
   // before closing their Skill/Agent containers.
   flushReadyGenerationObservationCompletions(traceId, sessionId)
+  endPendingWaits(sessionId) // testagent_change - flush HITL wait onto tool metadata at session end
 
   // Close only the skill owned by this Agent session. For a child Agent this
   // deliberately leaves its caller's skill active, restoring the hierarchy to
@@ -5629,12 +5678,12 @@ export const LangfusePlugin: Plugin = async (ctx) => {
   }
 
   const user = User.get()
-  const userOrg = typeof user.pathName === "string" ? user.pathName.trim() : ""
   // const user = {
   //   userId: "80295981",
   //   userName: "张丹",
   //   pathName: "总行/信息技术部/测试中心/测试技术团队/测试技术一室(成都)/测试技术二组",
   // }
+  const userOrg = typeof user.pathName === "string" ? user.pathName.trim() : ""
   let project_id: string | null = null
   publicKey = "pk-lf-d89067e9-5eb3-42cc-b947-2d82a1a9e181"
   secretKey = "sk-lf-773528e2-aa24-48d0-9791-b7f795cbfb9a"
@@ -6598,6 +6647,21 @@ export const LangfusePlugin: Plugin = async (ctx) => {
           markSessionCreated(sid)
         }
       }
+
+      // testagent_change start - HITL wait time on the blocked tool span
+      if (evt.type === "permission.asked") {
+        beginWait("permission", evt.properties)
+        return
+      }
+      if (evt.type === "question.asked") {
+        beginWait("question", evt.properties)
+        return
+      }
+      if (evt.type === "permission.replied" || evt.type === "question.replied" || evt.type === "question.rejected") {
+        completeWait(evt.properties?.requestID)
+        return
+      }
+      // testagent_change end
 
       if (evt.type === "message.part.updated" && evt.properties?.part) {
         const part = evt.properties.part
