@@ -266,6 +266,16 @@ const toolCallInfos = new Map<
   string,
   { spanId: string; traceId: string; sessionId: string; toolName?: string; agentSpanId?: string }
 >()
+// testagent_change start - HITL wait time on the blocked tool span
+type WaitKind = "permission" | "question"
+interface PendingWait {
+  sessionId: string
+  kind: WaitKind
+  toolCallId?: string
+  startedAt: Date
+}
+const pendingWaits = new Map<string, PendingWait>()
+// testagent_change end
 const sessionSpanIds = new Map<string, Set<string>>()
 interface SubagentInvocation {
   agentSpanId: string
@@ -1860,6 +1870,11 @@ function cleanupTraceState(traceId: string, sessionIds: string[]) {
       toolResultSnapshots.delete(callID)
     }
   }
+  // testagent_change start - drop HITL waits with the completed trace
+  for (const [requestId, pending] of [...pendingWaits]) {
+    if (sessionIdSet.has(pending.sessionId)) pendingWaits.delete(requestId)
+  }
+  // testagent_change end
   for (const [callID, span] of [...pendingSkillSpans]) {
     if (span.traceId === traceId) pendingSkillSpans.delete(callID)
   }
@@ -3442,6 +3457,45 @@ export function withToolCallIdMetadata(metadata: Record<string, any>, value: any
   const toolCallId = getToolCallId(value)
   return toolCallId ? { ...metadata, tool_call_id: toolCallId } : metadata
 }
+
+// testagent_change start - store HITL wait on the blocked tool span
+function beginWait(kind: WaitKind, properties: any) {
+  const requestId = properties?.id
+  const sessionId = properties?.sessionID
+  if (!requestId || !sessionId || pendingWaits.has(requestId)) return
+  pendingWaits.set(requestId, {
+    sessionId,
+    kind,
+    toolCallId: getToolCallId(properties?.tool),
+    startedAt: new Date(),
+  })
+}
+
+function completeWait(requestId: string | undefined) {
+  if (!requestId) return
+  const pending = pendingWaits.get(requestId)
+  if (!pending) return
+  pendingWaits.delete(requestId)
+  const ms = Date.now() - pending.startedAt.getTime()
+  if (ms < 10) return
+  const callID = pending.toolCallId ?? findUnresolvedToolCall(pending.sessionId)?.callID
+  if (!callID) return
+  const info = toolCallInfos.get(callID)
+  const span = info && traceBatches.get(info.traceId)?.spans.find((item) => item.id === info.spanId)
+  if (!info || !span) return
+  const key = pending.kind === "permission" ? "permissionWaitMs" : "questionWaitMs"
+  const metadata = { ...span.metadata, [key]: (span.metadata?.[key] ?? 0) + ms }
+  updateSpanInBatch(info.traceId, info.spanId, { metadata })
+  updateSpanImmediately(info.traceId, info.spanId, { metadata })
+}
+
+function endPendingWaits(sessionId: string) {
+  for (const [requestId, pending] of [...pendingWaits]) {
+    if (pending.sessionId !== sessionId) continue
+    completeWait(requestId)
+  }
+}
+// testagent_change end
 
 export function formatGenerationToolCalls(
   toolCalls: Array<{ toolCallId: string; name: string; args: any }>,
@@ -5545,6 +5599,7 @@ async function finalizeSessionTerminal(
   // Either terminal event is an authoritative Agent boundary. Flush children
   // before closing their Skill/Agent containers.
   flushReadyGenerationObservationCompletions(traceId, sessionId)
+  endPendingWaits(sessionId) // testagent_change - flush HITL wait onto tool metadata at session end
 
   // Close only the skill owned by this Agent session. For a child Agent this
   // deliberately leaves its caller's skill active, restoring the hierarchy to
@@ -6592,6 +6647,21 @@ export const LangfusePlugin: Plugin = async (ctx) => {
           markSessionCreated(sid)
         }
       }
+
+      // testagent_change start - HITL wait time on the blocked tool span
+      if (evt.type === "permission.asked") {
+        beginWait("permission", evt.properties)
+        return
+      }
+      if (evt.type === "question.asked") {
+        beginWait("question", evt.properties)
+        return
+      }
+      if (evt.type === "permission.replied" || evt.type === "question.replied" || evt.type === "question.rejected") {
+        completeWait(evt.properties?.requestID)
+        return
+      }
+      // testagent_change end
 
       if (evt.type === "message.part.updated" && evt.properties?.part) {
         const part = evt.properties.part
