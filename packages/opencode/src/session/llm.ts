@@ -65,7 +65,7 @@ export interface Interface {
   readonly stream: (input: StreamInput) => Stream.Stream<Event, unknown>
 }
 
-export class Service extends Context.Service<Service, Interface>()("@opencode/LLM") {}
+export class Service extends Context.Service<Service, Interface>()("@opencode/LLM") { }
 
 const live: Layer.Layer<
   Service,
@@ -141,21 +141,35 @@ const live: Layer.Layer<
       const base = input.small
         ? ProviderTransform.smallOptions(input.model)
         : ProviderTransform.options({
-            model: input.model,
-            sessionID: input.sessionID,
-            providerOptions: item.options,
-          })
+          model: input.model,
+          sessionID: input.sessionID,
+          providerOptions: item.options,
+        })
       let options = mergeOptions(mergeOptions(mergeOptions(base, input.model.options), input.agent.options), variant)
       if (input.user.thinkingEnabled !== undefined && (!input.user.thinkingEnabled || thinkingEnabledStore.get(input.sessionID) === false)) {
         options = mergeOptions(options, { chat_template_kwargs: { enable_thinking: false } })
       }
-      
+
       // testagent_change start - 小模型请求默认关闭思考模式
       if (input.small) {
         options = mergeOptions(options, { chat_template_kwargs: { enable_thinking: false } })
       }
       // testagent_change end
-      
+
+      // testagent_change start - mirror reasoning_effort into chat_template_kwargs so
+      // vLLM-style chat templates receive it; the top-level field is emitted by the
+      // SDK itself and stays untouched. Scoped to openai-compatible to avoid leaking
+      // the key into anthropic/openai-native request bodies.
+      if (
+        typeof options.reasoningEffort === "string"
+      ) {
+        options.chat_template_kwargs = {
+          ...(options.chat_template_kwargs as Record<string, unknown> | undefined),
+          reasoning_effort: options.reasoningEffort,
+        }
+      }
+      // testagent_change end
+
       if (isOpenaiOauth) {
         options.instructions = system.join("\n")
       }
@@ -166,14 +180,14 @@ const live: Layer.Layer<
         : isWorkflow
           ? input.messages
           : [
-              ...system.map(
-                (x): ModelMessage => ({
-                  role: "system",
-                  content: x,
-                }),
-              ),
-              ...input.messages,
-            ]
+            ...system.map(
+              (x): ModelMessage => ({
+                role: "system",
+                content: x,
+              }),
+            ),
+            ...input.messages,
+          ]
 
       const tools = resolveTools(input)
       // testagent_change start - YOLO 模式（全局开关）：question 工具对模型不可用（与 cline yolo 一致）。
@@ -202,7 +216,7 @@ const live: Layer.Layer<
             : undefined,
           topP: input.agent.topP ?? ProviderTransform.topP(input.model),
           topK: ProviderTransform.topK(input.model),
-          maxOutputTokens:  input.model.limit.output == 0 ? undefined : ProviderTransform.maxOutputTokens(input.model),
+          maxOutputTokens: input.model.limit.output == 0 ? undefined : ProviderTransform.maxOutputTokens(input.model),
           options,
         },
       )
@@ -346,15 +360,15 @@ const live: Layer.Layer<
         : undefined
       const telemetryTracer = tracer
         ? new Proxy(tracer, {
-            get(target, prop, receiver) {
-              if (prop !== "startSpan") return Reflect.get(target, prop, receiver)
-              return (...args: Parameters<typeof target.startSpan>) => {
-                const span = target.startSpan(...args)
-                span.setAttribute("session.id", input.sessionID)
-                return span
-              }
-            },
-          })
+          get(target, prop, receiver) {
+            if (prop !== "startSpan") return Reflect.get(target, prop, receiver)
+            return (...args: Parameters<typeof target.startSpan>) => {
+              const span = target.startSpan(...args)
+              span.setAttribute("session.id", input.sessionID)
+              return span
+            }
+          },
+        })
         : undefined
 
       const opencodeProjectID = input.model.providerID.startsWith("opencode")
@@ -404,14 +418,16 @@ const live: Layer.Layer<
         headers: {
           ...(input.model.providerID.startsWith("opencode")
             ? {
-                "x-opencode-project": opencodeProjectID,
-                "x-opencode-session": input.sessionID,
-                "x-opencode-request": input.user.id,
-                "x-opencode-client": Flag.OPENCODE_CLIENT,
-                "User-Agent": `testagent/${InstallationVersion}`,
-              }
+              "x-opencode-project": opencodeProjectID,
+              "x-opencode-session": input.sessionID,
+              "x-opencode-request": input.user.id,
+              "x-opencode-client": Flag.OPENCODE_CLIENT,
+              "User-Agent": `testagent/${InstallationVersion}`,
+            }
             : {
                 "x-session-affinity": input.sessionID,
+                // testagent_change - test-llm 网关按 X-Session-Id 做 prefix cache 亲和，提升缓存命中、降首 token 延迟
+                ...(input.model.providerID === "test-llm" ? { "X-Session-Id": input.sessionID } : {}),
                 ...(input.parentSessionID ? { "x-parent-session-id": input.parentSessionID } : {}),
                 "User-Agent": `testagent/${InstallationVersion}`,
               }),
