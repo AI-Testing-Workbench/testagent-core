@@ -62,7 +62,7 @@ export interface Interface {
   readonly defaultAgent: () => Effect.Effect<string>
   // test-workbench_change start - 失效实例级 agent 缓存:管理面板写入 ~/.config/testagent/agent/*.md
   // 后,host 调 POST /agent/reload 即可让下一次 GET /agent 重扫清单
-  readonly reload: () => Effect.Effect<void>
+  readonly reload: (opts?: Config.Reload) => Effect.Effect<void> // testagent_change
   // test-workbench_change end
   // testagent_change start - override methods
   readonly getSessionOverride: (sessionID: string) => Effect.Effect<{
@@ -576,8 +576,8 @@ export const layer = Layer.effect(
       // test-workbench_change start - reload:失效实例级 state,下一次访问按当前 config 重建。
       // agent/*.md 是在 config 加载时合并进 Config 的(config.ts ConfigAgent.load),
       // 必须先失效 Config 实例缓存,否则重建拿到的仍是旧合并结果(文件不会重扫)。
-      reload: Effect.fn("Agent.reload")(function* () {
-        yield* config.invalidateInstance()
+      reload: Effect.fn("Agent.reload")(function* (opts?: Config.Reload) { // testagent_change
+        if (opts?.config !== false) yield* config.invalidateInstance() // testagent_change
         yield* InstanceState.invalidate(state)
       }),
       // test-workbench_change end

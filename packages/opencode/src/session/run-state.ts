@@ -154,7 +154,7 @@ export const layer = Layer.effect(
       onInterrupt: Effect.Effect<MessageV2.WithParts>,
       work: Effect.Effect<MessageV2.WithParts>,
     ) {
-      return yield* (yield* runner(sessionID, onInterrupt)).ensureRunning(work)
+      return yield* (yield* runner(sessionID, onInterrupt)).ensureRunning(status.run(work)) // testagent_change
     })
 
     const startShell = Effect.fn("SessionRunState.startShell")(function* (
@@ -163,7 +163,7 @@ export const layer = Layer.effect(
       work: Effect.Effect<MessageV2.WithParts>,
       ready?: Latch.Latch,
     ) {
-      return yield* (yield* runner(sessionID, onInterrupt)).startShell(work, ready)
+      return yield* (yield* runner(sessionID, onInterrupt)).startShell(status.run(work), ready) // testagent_change
     })
 
     return Service.of({ assertNotBusy, cancel, ensureRunning, startShell })

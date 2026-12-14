@@ -1,4 +1,4 @@
-import type { AuthOAuthResult, Hooks } from "@opencode-ai/plugin"
+import type { AuthOAuthResult } from "@opencode-ai/plugin" // testagent_change
 import { Auth } from "@/auth"
 import { InstanceState } from "@/effect/instance-state"
 import { zod } from "@/util/effect-zod"
@@ -87,8 +87,6 @@ export type Error =
   | InstanceType<typeof OauthCallbackFailed>
   | InstanceType<typeof ValidationFailed>
 
-type Hook = NonNullable<Hooks["auth"]>
-
 export interface Interface {
   readonly methods: () => Effect.Effect<Methods>
   readonly authorize: (
@@ -99,11 +97,6 @@ export interface Interface {
   readonly callback: (input: { providerID: ProviderID } & CallbackInput) => Effect.Effect<void, Error>
 }
 
-interface State {
-  hooks: Record<ProviderID, Hook>
-  pending: Map<ProviderID, AuthOAuthResult>
-}
-
 export class Service extends Context.Service<Service, Interface>()("@opencode/ProviderAuth") {}
 
 export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> = Layer.effect(
@@ -111,25 +104,18 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> =
   Effect.gen(function* () {
     const auth = yield* Auth.Service
     const plugin = yield* Plugin.Service
-    const state = yield* InstanceState.make<State>(
-      Effect.fn("ProviderAuth.state")(function* () {
-        const plugins = yield* plugin.list()
-        return {
-          hooks: Record.fromEntries(
-            Arr.filterMap(plugins, (x) =>
-              x.auth?.provider !== undefined
-                ? Result.succeed([ProviderID.make(x.auth.provider), x.auth] as const)
-                : Result.failVoid,
-            ),
-          ),
-          pending: new Map<ProviderID, AuthOAuthResult>(),
-        }
-      }),
-    )
+    // testagent_change start - 新授权使用当前插件，已开始的授权继续使用原回调。
+    const state = yield* InstanceState.make(() => Effect.succeed(new Map<ProviderID, AuthOAuthResult>()))
+    const current = Effect.map(plugin.list(), (plugins) => Record.fromEntries(
+      Arr.filterMap(plugins, (x) => x.auth?.provider !== undefined
+        ? Result.succeed([ProviderID.make(x.auth.provider), x.auth] as const)
+        : Result.failVoid),
+    ))
+    // testagent_change end
 
     const decode = Schema.decodeUnknownSync(Methods)
     const methods = Effect.fn("ProviderAuth.methods")(function* () {
-      const hooks = (yield* InstanceState.get(state)).hooks
+      const hooks = yield* current // testagent_change
       return decode(
         Record.map(hooks, (item) =>
           item.methods.map((method) => ({
@@ -163,8 +149,11 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> =
     const authorize = Effect.fn("ProviderAuth.authorize")(function* (
       input: { providerID: ProviderID } & AuthorizeInput,
     ) {
-      const { hooks, pending } = yield* InstanceState.get(state)
-      const method = hooks[input.providerID].methods[input.method]
+      // testagent_change start
+      const pending = yield* InstanceState.get(state)
+      const method = (yield* current)[input.providerID]?.methods[input.method]
+      if (!method) return yield* Effect.fail(new OauthMissing({ providerID: input.providerID }))
+      // testagent_change end
       if (method.type !== "oauth") return
 
       if (method.prompts && input.inputs) {
@@ -186,7 +175,7 @@ export const layer: Layer.Layer<Service, never, Auth.Service | Plugin.Service> =
     })
 
     const callback = Effect.fn("ProviderAuth.callback")(function* (input: { providerID: ProviderID } & CallbackInput) {
-      const pending = (yield* InstanceState.get(state)).pending
+      const pending = yield* InstanceState.get(state) // testagent_change
       const match = pending.get(input.providerID)
       if (!match) return yield* Effect.fail(new OauthMissing({ providerID: input.providerID }))
       if (match.method === "code" && !input.code) {

@@ -10,6 +10,15 @@ import {
 } from "./shared"
 import { ConfigPlugin } from "@/config/plugin"
 import { InstallationVersion } from "@opencode-ai/core/installation/version"
+import { createHash } from "node:crypto" // testagent_change
+import { readFile } from "node:fs/promises" // testagent_change
+import { createRequire } from "node:module" // testagent_change
+import { fileURLToPath } from "node:url" // testagent_change
+
+// testagent_change start
+const cache = createRequire(import.meta.url).cache
+const revisions = new Map<string, string>()
+// testagent_change end
 
 export namespace PluginLoader {
   // A normalized plugin declaration derived from config before any filesystem or npm work happens.
@@ -120,10 +129,29 @@ export namespace PluginLoader {
   }
 
   // Import the resolved module only after all earlier validation has succeeded.
-  export async function load(row: Resolved): Promise<{ ok: true; value: Loaded } | { ok: false; error: unknown }> {
+  export async function load(
+    row: Resolved,
+    kind?: PluginKind,
+  ): Promise<{ ok: true; value: Loaded } | { ok: false; error: unknown }> {
     let mod
     try {
-      mod = await import(row.entry)
+      // testagent_change start
+      const url =
+        kind === "server" && row.source === "file" && row.entry.startsWith("file:") ? new URL(row.entry) : undefined
+      if (url && /\.[cm]?[jt]sx?$/i.test(url.pathname)) {
+        const file = fileURLToPath(url)
+        const hash = createHash("sha256")
+          .update(await readFile(file))
+          .digest("hex")
+        // Node 的 ES 模块按完整网址缓存；Bun 的文件网址及 CommonJS 都可能按路径缓存。
+        if (revisions.get(file) !== hash) {
+          delete cache[file]
+          revisions.set(file, hash)
+        }
+        url.searchParams.set("testagent", hash)
+      }
+      mod = await import(url?.href ?? row.entry)
+      // testagent_change end
     } catch (error) {
       return { ok: false, error }
     }
@@ -164,7 +192,7 @@ export namespace PluginLoader {
       return
     }
 
-    const loaded = await load(resolved.value)
+    const loaded = await load(resolved.value, kind) // testagent_change
     if (!loaded.ok) {
       report?.error?.(candidate, retry, "load", loaded.error, resolved.value)
       return

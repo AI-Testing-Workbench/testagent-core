@@ -3,6 +3,7 @@ import path from "path"
 import fs from "fs/promises" // testagent_change
 import { Server } from "../../src/server/server"
 import * as Log from "@opencode-ai/core/util/log"
+import { Global } from "@opencode-ai/core/global" // testagent_change
 import { resetDatabase } from "../fixture/db"
 import { disposeAllInstances, tmpdir } from "../fixture/fixture"
 import { waitGlobalBusEventPromise } from "./global-bus"
@@ -26,6 +27,40 @@ afterEach(async () => {
 })
 
 describe("config HttpApi", () => {
+  // testagent_change start
+  test("全局补丁返回前所有打开的目录已更新，即使关闭文件监听", async () => {
+    await using a = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
+    await using b = await tmpdir({ git: true, config: { formatter: false, lsp: false } })
+    const file = path.join(Global.Path.config, "testagent.jsonc")
+    const before = await Bun.file(file).exists() ? await Bun.file(file).text() : undefined
+    const flag = process.env.TESTAGENT_DISABLE_CONFIG_WATCH
+    const get = async (directory: string) => {
+      const res = await app().request("/config", { headers: { "x-opencode-directory": directory } })
+      expect(res.status).toBe(200)
+      return res.json()
+    }
+    try {
+      process.env.TESTAGENT_DISABLE_CONFIG_WATCH = "true"
+      await Bun.write(file, JSON.stringify({ $schema: "https://opencode.ai/config.json" }))
+      for (const dir of [a.path, b.path]) expect((await get(dir)).mcp?.reloading).toBeUndefined()
+      const item = { type: "local", command: ["unused"], enabled: false }
+      const res = await app().request("/global/config", {
+        method: "PATCH",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ mcp: { reloading: item } }),
+      })
+      expect(res.status).toBe(200)
+      for (const dir of [a.path, b.path]) expect((await get(dir)).mcp?.reloading).toEqual(item)
+    } finally {
+      if (flag === undefined) delete process.env.TESTAGENT_DISABLE_CONFIG_WATCH
+      else process.env.TESTAGENT_DISABLE_CONFIG_WATCH = flag
+      if (before === undefined) await fs.rm(file, { force: true })
+      else await fs.writeFile(file, before)
+      await app().request("/global/config", { method: "PATCH", headers: { "content-type": "application/json" }, body: "{}" })
+    }
+  }, 30000)
+  // testagent_change end
+
   test("serves config update through Hono bridge", async () => {
     await using tmp = await tmpdir({ config: { formatter: false, lsp: false } })
     const disposed = waitDisposed(tmp.path)

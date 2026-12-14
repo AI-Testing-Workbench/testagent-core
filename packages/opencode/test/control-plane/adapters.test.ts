@@ -68,4 +68,22 @@ describe("control-plane/adapters", () => {
       directory: "/two",
     })
   })
+
+  // testagent_change start
+  test("卸载仅撤销自己的适配器注册，并恢复仍存活的同名注册", () => {
+    const id = ProjectID.make("test-adapter-reload")
+    const type = "overlap"
+    const shared = adapter("/shared")
+    const first = registerAdapter(id, type, shared)
+    const second = registerAdapter(id, type, shared)
+    const third = registerAdapter(id, type, adapter("/last"))
+    first()
+    expect(getAdapter(id, type).name).toBe("/last")
+    third()
+    first()
+    expect(getAdapter(id, type)).toBe(shared)
+    second()
+    expect(() => getAdapter(id, type)).toThrow()
+  })
+  // testagent_change end
 })

@@ -80,6 +80,7 @@ const mcp = Layer.succeed(
     hasStoredTokens: () => Effect.succeed(false),
     getAuthStatus: () => Effect.succeed("not_authenticated" as const),
     reload: () => Effect.void, // testagent_change - add reload mock
+    reconcile: () => Effect.void, // testagent_change
   }),
 )
 

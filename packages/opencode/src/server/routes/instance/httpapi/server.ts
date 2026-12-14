@@ -52,6 +52,7 @@ import { lazy } from "@/util/lazy"
 import { Vcs } from "@/project/vcs"
 import { Worktree } from "@/worktree"
 import { WorktreeDiff } from "@/testagent/review/worktree-diff"
+import { ConfigWatch } from "@/testagent/config-watch" // testagent_change
 import { Workspace } from "@/control-plane/workspace"
 import { CorsConfig, isAllowedCorsOrigin, type CorsOptions } from "@/server/cors"
 import * as Log from "@opencode-ai/core/util/log"
@@ -193,6 +194,7 @@ export function createRoutes(corsOptions?: CorsOptions) {
       Auth.defaultLayer,
       Command.defaultLayer,
       Config.defaultLayer,
+      ConfigWatch.defaultLayer, // testagent_change
       File.defaultLayer,
       FileWatcher.defaultLayer,
       Format.defaultLayer,

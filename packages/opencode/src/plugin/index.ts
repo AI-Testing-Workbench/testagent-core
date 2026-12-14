@@ -73,8 +73,12 @@ function eventKey(input: { id?: string; type?: string; properties?: unknown }) {
 }
 // testagent_change end
 
+type Status = NonNullable<Config.Info["plugin_status"]> // testagent_change
 type State = {
   hooks: Hooks[]
+  cfg: Config.Info // testagent_change
+  base: Status // testagent_change
+  notify: Effect.Effect<void> // testagent_change
 }
 
 // Hook names that follow the (input, output) => Promise<void> trigger pattern
@@ -94,6 +98,7 @@ export interface Interface {
   ) => Effect.Effect<Output>
   readonly list: () => Effect.Effect<Hooks[]>
   readonly init: () => Effect.Effect<void>
+  readonly reload: (full: boolean, refresh: Effect.Effect<void>) => Effect.Effect<boolean> // testagent_change
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Plugin") {}
@@ -162,6 +167,40 @@ export const layer = Layer.effect(
     const bus = yield* Bus.Service
     const config = yield* Config.Service
 
+    // testagent_change start
+    const publish = Effect.fnUntraced(function* (cfg: Config.Info, status: Status) {
+      cfg.plugin_status = status
+      yield* config.setPluginStatus(status)
+      const directory = yield* InstanceState.directory
+      GlobalBus.emit("event", {
+        directory,
+        payload: { type: "global.config.updated", properties: { directory, reason: "plugin-status" } },
+      } satisfies GlobalEvent)
+    })
+
+    const configure = Effect.fnUntraced(function* (hooks: Hooks[], cfg: Config.Info, base: Status) {
+      const failed = new Map(base.failed.map((item) => [item.spec, item.error]))
+      for (const hook of hooks) {
+        const call = hook.config
+        if (!call) continue
+        yield* Effect.tryPromise({
+          try: () => Promise.resolve(call.call(hook, cfg as Parameters<typeof call>[0])),
+          catch: errorMessage,
+        }).pipe(
+          Effect.catch((error) => {
+            const spec = (hook as Hooks & { _spec?: string })._spec
+            if (spec && base.success.includes(spec)) failed.set(spec, error)
+            return Effect.logError("插件配置钩子执行失败", { spec, error })
+          }),
+        )
+      }
+      return {
+        success: base.success.filter((spec) => !failed.has(spec)),
+        failed: Array.from(failed, ([spec, error]) => ({ spec, error })),
+      }
+    })
+    // testagent_change end
+
     const state = yield* InstanceState.make<State>(
       Effect.fn("Plugin.state")(function* (ctx) {
         // testagent_change start - log directory to understand multiple initializations
@@ -174,10 +213,13 @@ export const layer = Layer.effect(
 
         const hooks: Hooks[] = []
         const cfg = yield* config.get()
-        // testagent_change start - skip all built-in and external plugins when globally disabled
+        // testagent_change start
+        const finish = Effect.fnUntraced(function* (base: Status, status = base) {
+          return { hooks, cfg, base, notify: yield* Effect.cached(publish(cfg, status)) }
+        })
         if (cfg.plugin_enable === false) {
           yield* Effect.logInfo("插件系统已被配置禁用")
-          return { hooks }
+          return yield* finish({ success: [], failed: [] })
         }
         // testagent_change end
         const bridge = yield* EffectBridge.make()
@@ -201,16 +243,35 @@ export const layer = Layer.effect(
           headers: ServerAuth.headers(),
           fetch: async (...args) => Server.Default().app.fetch(...args),
         })
-        const input: PluginInput = {
+        // testagent_change start
+        const owners = new Set<() => void>()
+        const owner = () => {
+          const adapters: (() => void)[] = []
+          const dispose = () => {
+            owners.delete(dispose)
+            for (const off of adapters.splice(0).reverse()) off()
+          }
+          owners.add(dispose)
+          return {
+            dispose,
+            register(type: string, adapter: PluginWorkspaceAdapter) {
+              if (owners.has(dispose)) adapters.push(registerAdapter(ctx.project.id, type, adapter as WorkspaceAdapter))
+            },
+          }
+        }
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            for (const dispose of owners) dispose()
+          }),
+        )
+        // testagent_change end
+        const input = (workspace: PluginInput["experimental_workspace"]): PluginInput => ({
+          // testagent_change
           client,
           project: ctx.project,
           worktree: ctx.worktree,
           directory: ctx.directory,
-          experimental_workspace: {
-            register(type: string, adapter: PluginWorkspaceAdapter) {
-              registerAdapter(ctx.project.id, type, adapter as WorkspaceAdapter)
-            },
-          },
+          experimental_workspace: { register: workspace.register }, // testagent_change
           get serverUrl(): URL {
             return Server.url ?? new URL("http://localhost:4096")
           },
@@ -254,7 +315,7 @@ export const layer = Layer.effect(
             )
           },
           // testagent_change end
-        }
+        }) // testagent_change
 
         for (const plugin of INTERNAL_PLUGINS) {
           // testagent_change start - skip LangfusePlugin when disabled in config
@@ -269,9 +330,11 @@ export const layer = Layer.effect(
           // testagent_change end
           yield* Effect.logInfo("正在加载内置插件", { name: plugin.name })
           const opts = plugin === GoalPlugin ? cfg.goal : undefined
+          const binding = owner() // testagent_change
           const init = yield* Effect.tryPromise({
-            try: () => plugin(input, opts),
+            try: () => plugin(input(binding), opts), // testagent_change
             catch: (err) => {
+              binding.dispose() // testagent_change
               bridge.fork(Effect.logError("内置插件加载失败", { name: plugin.name, error: err }))
             },
           }).pipe(Effect.option)
@@ -378,26 +441,33 @@ export const layer = Layer.effect(
                 bridge.fork(Effect.logError("插件加载失败", { path: spec, target: resolved?.entry, error: message }))
                 publishPluginError(`Failed to load plugin ${spec}: ${message}`)
               },
-              success(candidate) {
-                // testagent_change start - track successful plugin
-                pluginResults.success.push(candidate.plan.spec)
-                // testagent_change end
-                bridge.fork(Effect.logInfo("插件加载成功", { path: candidate.plan.spec }))
-              },
             },
           }),
         )
 
-        // testagent_change start - expose runtime plugin status for settings UI
-        cfg.plugin_status = pluginResults
-        yield* config.setPluginStatus(pluginResults)
-        GlobalBus.emit("event", {
-          directory: ctx.directory,
-          payload: {
-            type: "global.config.updated",
-            properties: { directory: ctx.directory, reason: "plugin-status" },
-          },
-        } satisfies GlobalEvent)
+        // testagent_change start
+        for (const load of loaded) {
+          // 同一模块的旧式多入口全部成功才注册，不能把仅导入成功报告为已经生效。
+          const registered: Hooks[] = []
+          const binding = owner()
+          yield* Effect.tryPromise({
+            try: () => applyPlugin(load, input(binding), registered),
+            catch: errorMessage,
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => {
+                hooks.push(...registered)
+                pluginResults.success.push(load.spec)
+              }),
+            ),
+            Effect.catch((message) => {
+              binding.dispose()
+              pluginFailed.set(load.spec, message)
+              publishPluginError(`插件初始化失败 ${load.spec}: ${message}`)
+              return Effect.logError("插件初始化失败", { spec: load.spec, message })
+            }),
+          )
+        }
         // testagent_change end
 
         // testagent_change start - notify all plugins loaded with detailed results
@@ -423,42 +493,9 @@ export const layer = Layer.effect(
           }
         }
         // testagent_change end
-        for (const load of loaded) {
-          if (!load) continue
-
-          // Keep plugin execution sequential so hook registration and execution
-          // order remains deterministic across plugin runs.
-          yield* Effect.tryPromise({
-            try: () => applyPlugin(load, input, hooks),
-            catch: (err) => {
-              const message = errorMessage(err)
-              bridge.fork(Effect.logError("插件加载失败", { path: load.spec, error: message }))
-              return message
-            },
-          }).pipe(
-            Effect.catch(() => {
-              // TODO: make proper events for this
-              // bus.publish(Session.Event.Error, {
-              //   error: new NamedError.Unknown({
-              //     message: `Failed to load plugin ${load.spec}: ${message}`,
-              //   }).toObject(),
-              // })
-              return Effect.void
-            }),
-          )
-        }
-
         yield* Effect.logInfo("外部插件应用完成", { count: loaded.filter(Boolean).length })
 
-        // Notify plugins of current config
-        for (const hook of hooks) {
-          yield* Effect.tryPromise({
-            try: () => Promise.resolve((hook as any).config?.(cfg)),
-            catch: (err) => {
-              bridge.fork(Effect.logError("插件配置钩子执行失败", { spec: (hook as any)._spec ?? "unknown", error: err })) // testagent_change
-            },
-          }).pipe(Effect.ignore)
-        }
+        const status = yield* configure(hooks, cfg, pluginResults) // testagent_change
 
         // Subscribe to bus events, fiber interrupted when scope closes
         // testagent_change start - dedupe message sync events forwarded through GlobalBus fallback
@@ -479,35 +516,35 @@ export const layer = Layer.effect(
               sendEvent(hooks, input)
             }),
           ),
-          Effect.forkScoped,
+          Effect.forkScoped({ startImmediately: true }), // testagent_change
         )
 
         // testagent_change start - forward message sync events from global bus to plugins
         const workspace = yield* InstanceState.workspaceID
-        yield* Stream.callback<GlobalEvent>((queue) => {
-          const handler = (event: GlobalEvent) => {
-            if (event.directory && event.directory !== ctx.directory) return
-            if (event.project && event.project !== ctx.project.id) return
-            if (event.workspace && event.workspace !== workspace) return
-            const payload = event.payload
-            if (!payload || typeof payload !== "object") return
-            if (!isMessageSyncEvent(String((payload as { type?: string }).type))) return
-            if (!shouldForward(payload as { id?: string; type?: string; properties?: unknown })) return
-            Queue.offerUnsafe(queue, event)
-          }
-          return Effect.acquireRelease(
-            Effect.sync(() => GlobalBus.on("event", handler)),
-            () => Effect.sync(() => GlobalBus.off("event", handler)),
-          )
-        }).pipe(
+        const queue = yield* Queue.unbounded<GlobalEvent>()
+        const handler = (event: GlobalEvent) => {
+          if (event.directory && event.directory !== ctx.directory) return
+          if (event.project && event.project !== ctx.project.id) return
+          if (event.workspace && event.workspace !== workspace) return
+          const payload = event.payload
+          if (!payload || typeof payload !== "object") return
+          if (!isMessageSyncEvent(String((payload as { type?: string }).type))) return
+          if (!shouldForward(payload as { id?: string; type?: string; properties?: unknown })) return
+          Queue.offerUnsafe(queue, event)
+        }
+        // 先注册再宣布就绪；关闭插件作用域时同步卸载监听。
+        yield* Effect.acquireRelease(
+          Effect.sync(() => GlobalBus.on("event", handler)),
+          () => Effect.sync(() => GlobalBus.off("event", handler)),
+        )
+        yield* Stream.fromQueue(queue).pipe(
           Stream.runForEach((input) => Effect.sync(() => sendEvent(hooks, input.payload))),
-          Effect.forkScoped,
+          Effect.forkScoped({ startImmediately: true }), // testagent_change
         )
         // testagent_change end
 
         yield* Effect.logInfo("插件状态初始化完成", { hookCount: hooks.length })
-
-        return { hooks }
+        return yield* finish(pluginResults, status) // testagent_change
       }),
     )
 
@@ -532,10 +569,28 @@ export const layer = Layer.effect(
     })
 
     const init = Effect.fn("Plugin.init")(function* () {
-      yield* InstanceState.get(state)
+      yield* (yield* InstanceState.get(state)).notify // testagent_change
     })
 
-    return Service.of({ trigger, list, init })
+    // testagent_change start
+    const reload = Effect.fn("Plugin.reload")(function* (full: boolean, refresh: Effect.Effect<void>) {
+      // 关闭的只是该目录旧插件的事件订阅，不触碰总线、会话任务及其作用域。
+      if (full) yield* InstanceState.invalidate(state)
+      if (!full && !(yield* InstanceState.has(state))) return true
+      const s = yield* InstanceState.get(state)
+      const cfg = full ? s.cfg : yield* config.get()
+      if (!full && (cfg === s.cfg || !s.hooks.some((hook) => hook.config))) return true
+      const status = full ? undefined : yield* configure(s.hooks, cfg, s.base)
+      yield* refresh
+      // 配置钩子运行中可能另有保存。跳过过期代的完成通知，由目录队列使用最新快照补跑。
+      if (cfg !== (yield* config.get())) return false
+      s.cfg = cfg
+      if (status) s.notify = yield* Effect.cached(publish(cfg, status))
+      yield* s.notify
+      return true
+    })
+    return Service.of({ trigger, list, init, reload })
+    // testagent_change end
   }),
 )
 

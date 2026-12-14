@@ -79,7 +79,7 @@ export interface Interface {
   readonly all: () => Effect.Effect<Info[]>
   readonly dirs: () => Effect.Effect<string[]>
   readonly available: (agent?: Agent.Info) => Effect.Effect<Info[]>
-  readonly reload: () => Effect.Effect<void> // testagent_change - add reload method
+  readonly reload: (opts?: Config.Reload) => Effect.Effect<void> // testagent_change
 }
 
 // testagent_change start - add config parameter for reportWarning
@@ -302,8 +302,8 @@ export const layer = Layer.effect(
     })
 
     // testagent_change start - add reload method to invalidate cache
-    const reload = Effect.fn("Skill.reload")(function* () {
-      yield* config.invalidateInstance() // test-workbench_change - skill 目录/配置经 config.get() 读取,须先失效 Config 实例缓存
+    const reload = Effect.fn("Skill.reload")(function* (opts?: Config.Reload) {
+      if (opts?.config !== false) yield* config.invalidateInstance()
       yield* InstanceState.invalidate(discovered)
       yield* InstanceState.invalidate(state)
       log.info("skills reloaded")

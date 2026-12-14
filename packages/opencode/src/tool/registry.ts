@@ -17,7 +17,7 @@ import { JevTool } from "../testagent/tool/jev" // testagent_change
 import { ToastTool } from "../testagent/tool/toast" // testagent_change
 import * as Tool from "./tool"
 import { Config } from "@/config/config"
-import { type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin"
+import { type Hooks, type ToolContext as PluginToolContext, type ToolDefinition } from "@opencode-ai/plugin" // testagent_change
 import { Schema } from "effect"
 import z from "zod"
 import { ZodOverride } from "@/util/effect-zod"
@@ -68,6 +68,7 @@ type ReadDef = Tool.InferDef<typeof ReadTool>
 
 type State = {
   custom: Tool.Def[]
+  plugins: Effect.Effect<Tool.Def[]> // testagent_change
   builtin: Tool.Def[]
   task: TaskDef
   read: ReadDef
@@ -227,12 +228,16 @@ export const layer: Layer.Layer<
           }
         }
 
-        const plugins = yield* plugin.list()
-        for (const p of plugins) {
-          for (const [id, def] of Object.entries(p.tool ?? {})) {
-            custom.push(fromPlugin(id, def))
-          }
-        }
+        // testagent_change start - 工具定义跟随插件代际，已发出的工具调用保留原定义。
+        const cache = new WeakMap<Hooks[], Tool.Def[]>()
+        const plugins = Effect.map(plugin.list(), (hooks) => {
+          const previous = cache.get(hooks)
+          if (previous) return previous
+          const tools = hooks.flatMap((hook) => Object.entries(hook.tool ?? {}).map(([id, def]) => fromPlugin(id, def)))
+          cache.set(hooks, tools)
+          return tools
+        })
+        // testagent_change end
 
         yield* config.get()
         const questionEnabled =
@@ -264,6 +269,7 @@ export const layer: Layer.Layer<
 
         return {
           custom,
+          plugins, // testagent_change
           builtin: [
             tool.invalid,
             ...(questionEnabled ? [tool.question] : []),
@@ -293,7 +299,7 @@ export const layer: Layer.Layer<
 
     const all: Interface["all"] = Effect.fn("ToolRegistry.all")(function* () {
       const s = yield* InstanceState.get(state)
-      return [...s.builtin, ...s.custom] as Tool.Def[]
+      return [...s.builtin, ...s.custom, ...(yield* s.plugins)] // testagent_change
     })
 
     const ids: Interface["ids"] = Effect.fn("ToolRegistry.ids")(function* () {

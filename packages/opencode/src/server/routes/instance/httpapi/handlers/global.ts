@@ -1,6 +1,5 @@
 import { Config } from "@/config/config"
 import { GlobalBus, type GlobalEvent as GlobalBusEvent } from "@/bus/global"
-import { EffectBridge } from "@/effect/bridge"
 import { Bus } from "@/bus"
 import { Installation } from "@/installation"
 import { disposeAllInstancesAndEmitGlobalDisposed } from "@/server/global-lifecycle"
@@ -79,7 +78,6 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
   Effect.gen(function* () {
     const config = yield* Config.Service
     const installation = yield* Installation.Service
-    const bridge = yield* EffectBridge.make()
 
     const health = Effect.fn("GlobalHttpApi.health")(function* () {
       return { healthy: true as const, version: InstallationVersion }
@@ -100,17 +98,7 @@ export const globalHandlers = HttpApiBuilder.group(RootHttpApi, "global", (handl
       })
       const result = yield* config.updateGlobal(ctx.payload)
       yield* Effect.logInfo("global.config.update completed", { changed: result.changed })
-      if (result.changed) {
-        // testagent_change: For MCP-only config changes, skip disposeAllInstances
-        // and let the extension call /mcp/reload instead. This avoids killing all
-        // sessions, providers, and other services just because an MCP setting changed.
-        const keys = Object.keys(ctx.payload ?? {})
-        if (keys.length === 1 && keys[0] === "mcp") {
-          yield* Effect.logInfo("MCP-only config change, skipping full disposeAll - extension will call /mcp/reload")
-        } else {
-          bridge.fork(disposeAllInstancesAndEmitGlobalDisposed({ swallowErrors: true }))
-        }
-      }
+      // testagent_change: updateGlobal 已等待各目录处理本次写入，无需销毁正在运行的实例。
       return result.info
     })
 

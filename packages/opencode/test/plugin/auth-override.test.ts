@@ -14,7 +14,7 @@ import { TestConfig } from "../fixture/config"
 function layer(directory: string, plugins: string[]) {
   return ProviderAuth.layer.pipe(
     Layer.provide(Auth.defaultLayer),
-    Layer.provide(
+    Layer.provideMerge(
       Plugin.layer.pipe(
         Layer.provide(Bus.layer),
         Layer.provide(
@@ -37,6 +37,37 @@ function layer(directory: string, plugins: string[]) {
 }
 
 describe("plugin.auth-override", () => {
+  // testagent_change start
+  test("重载后移除旧授权方式，但可完成之前发起的授权", async () => {
+    await using tmp = await tmpdir()
+    const file = path.join(tmp.path, "auth.mjs")
+    await Bun.write(
+      file,
+      `export default { id: "review.auth", server: async () => ({ auth: {
+      provider: "review-auth", methods: [{ type: "oauth", label: "授权", authorize: async () => ({
+        method: "code", url: "about:blank", instructions: "测试授权", callback: async () => ({ type: "success", key: "fixture" })
+      }) }]
+    }}) }`,
+    )
+    const plugins = [pathToFileURL(file).href]
+    const providerID = ProviderID.make("review-auth")
+    await provideTestInstance({
+      directory: tmp.path,
+      fn: () =>
+        Effect.runPromise(
+          Effect.gen(function* () {
+            const svc = yield* ProviderAuth.Service
+            expect((yield* svc.methods())[providerID]?.[0].type).toBe("oauth")
+            expect((yield* svc.authorize({ providerID, method: 0 }))?.method).toBe("code")
+            plugins.pop()
+            yield* (yield* Plugin.Service).reload(true, Effect.void)
+            expect((yield* svc.methods())[providerID]).toBeUndefined()
+            yield* svc.callback({ providerID, method: 0, code: "test" })
+          }).pipe(Effect.provide(layer(tmp.path, plugins))),
+        ),
+    })
+  }, 30000)
+  // testagent_change end
   test("user plugin adds custom auth provider", async () => {
     await using tmp = await tmpdir({
       init: async (dir) => {

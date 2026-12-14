@@ -20,7 +20,7 @@ import { isRecord } from "@/util/record"
 import type { ConsoleState } from "./console-state"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
 import { InstanceState } from "@/effect/instance-state"
-import { Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema } from "effect"
+import { Context, Duration, Effect, Exit, Fiber, Layer, Option, Schema, Scope, Semaphore } from "effect" // testagent_change
 import { EffectFlock } from "@opencode-ai/core/util/effect-flock"
 import { containsPath } from "../project/instance-context"
 import { zod } from "@/util/effect-zod"
@@ -45,6 +45,10 @@ import { ConfigVariable } from "./variable"
 import { Npm } from "@opencode-ai/core/npm"
 
 const log = Log.create({ service: "config" })
+// testagent_change - 依赖安装的最长等待时间；超过后继续加载插件，只记录日志
+const DEPENDENCY_TIMEOUT = Duration.minutes(2)
+// testagent_change - 全局写入等待各目录刷新处理的上限；超时不影响写入结果
+const WRITE_NOTIFY_TIMEOUT = Duration.seconds(10)
 
 // Custom merge function that concatenates array fields instead of replacing them
 // Keep remeda's deep conditional merge type out of hot config-loading paths; TS profiling showed it dominates here.
@@ -483,6 +487,8 @@ type State = {
   consoleState: ConsoleState
 }
 
+export type Reload = { config?: boolean } // testagent_change - 复用已更新的配置时只清除对应服务的缓存
+
 export interface Interface {
   readonly get: () => Effect.Effect<Info>
   readonly getGlobal: () => Effect.Effect<Info>
@@ -491,6 +497,8 @@ export interface Interface {
   readonly updateGlobal: (config: Info) => Effect.Effect<{ info: Info; changed: boolean }>
   readonly invalidate: () => Effect.Effect<void>
   readonly invalidateInstance: () => Effect.Effect<void>
+  readonly onWrite: (listener: (file: string) => Effect.Effect<void>) => Effect.Effect<void, never, Scope.Scope> // testagent_change
+  readonly compare: (file: string) => Effect.Effect<{ before: Info; after: Info } | undefined> // testagent_change
   readonly directories: () => Effect.Effect<string[]>
   readonly testagentDirectories: () => Effect.Effect<string[]> // testagent_change
   readonly waitForDependencies: () => Effect.Effect<void>
@@ -596,12 +604,22 @@ export const layer = Layer.effect(
     const accountSvc = yield* Account.Service
     const env = yield* Env.Service
     const npmSvc = yield* Npm.Service
+    // testagent_change start
+    const listeners = new Set<(file: string) => Effect.Effect<void>>()
+    const writes = Semaphore.makeUnsafe(1)
+    const onWrite: Interface["onWrite"] = (listener) =>
+      Effect.acquireRelease(
+        Effect.sync(() => listeners.add(listener)),
+        () => Effect.sync(() => listeners.delete(listener)),
+      ).pipe(Effect.asVoid)
+    // testagent_change end
 
     const readConfigFile = (filepath: string) => fs.readFileStringSafe(filepath).pipe(Effect.orDie)
 
     const loadConfig = Effect.fnUntraced(function* (
       text: string,
       options: { path: string } | { dir: string; source: string },
+      persist = true, // testagent_change - 比较引用值时只读，不补写元数据
     ) {
       const source = "path" in options ? options.path : options.source
       const expanded = yield* Effect.promise(() =>
@@ -616,8 +634,10 @@ export const layer = Layer.effect(
       yield* Effect.promise(() => resolveLoadedPlugins(data, options.path))
       if (!data.$schema) {
         data.$schema = "https://opencode.ai/config.json"
-        const updated = text.replace(/^\s*\{/, '{\n  "$schema": "https://opencode.ai/config.json",')
-        yield* fs.writeFileString(options.path, updated).pipe(Effect.catch(() => Effect.void))
+        if (persist) { // testagent_change
+          const updated = text.replace(/^\s*\{/, '{\n  "$schema": "https://opencode.ai/config.json",')
+          yield* fs.writeFileString(options.path, updated).pipe(Effect.catch(() => Effect.void))
+        }
       }
       return data
     })
@@ -625,7 +645,7 @@ export const layer = Layer.effect(
     const loadFile = Effect.fnUntraced(function* (filepath: string) {
       yield* Effect.logInfo("loading", { path: filepath })
       const text = yield* readConfigFile(filepath)
-      if (!text) {
+      if (text === undefined) { // testagent_change - 空文件不是删除，编辑中的空内容应保留上次有效值
         yield* Effect.logInfo("file empty, skipping", { path: filepath })
         return {} as Info
       }
@@ -637,19 +657,51 @@ export const layer = Layer.effect(
       return data
     })
 
+    // testagent_change start - 配置源独立保留最近一次有效值，不能因另一个文件刷新而丢失。
+    const remember = (file: string, last: Map<string, Info>, warnings?: Warning[]) =>
+      loadFile(file).pipe(
+        Effect.tap((info) =>
+          Effect.sync(() => {
+            if (!Object.keys(info).length) return last.delete(file)
+            last.set(file, structuredClone(info))
+          }),
+        ),
+        Effect.catchDefect((err) => {
+          if (!toWarning(err)) return Effect.die(err)
+          if (warnings) caughtWarning(warnings, file, err)
+          return Effect.logWarning("配置文件无效，保留上次有效值", { file }).pipe(
+            Effect.as(structuredClone(last.get(file) ?? {})),
+          )
+        }),
+      )
+    const globals = new Map<string, Info>()
+    const history = yield* InstanceState.make(() => Effect.succeed(new Map<string, Info>()))
+    // 只重新展开本目录实际加载过的来源，不从无关文件读取引用，也不改动当前插件快照。
+    const compare = Effect.fn("Config.compare")(function* (file: string) {
+      const before = (yield* InstanceState.get(history)).get(file)
+      if (!before) return
+      const text = yield* readConfigFile(file)
+      if (text === undefined) return
+      const after = yield* loadConfig(text, { path: file }, false).pipe(
+        Effect.catchDefect((err) => toWarning(err) ? Effect.succeed(undefined) : Effect.die(err)),
+      )
+      if (after) return { before, after }
+    })
+    // testagent_change end
+
     const loadGlobal = Effect.fnUntraced(function* () {
       let result: Info = {}
       // testagent_change start - load opencode legacy global config first (lower priority, user-created)
-      result = mergeConfig(result, yield* loadFile(path.join(opencodeConfig, "config.json")))
-      result = mergeConfig(result, yield* loadFile(path.join(opencodeConfig, "opencode.json")))
-      result = mergeConfig(result, yield* loadFile(path.join(opencodeConfig, "opencode.jsonc")))
+      result = mergeConfig(result, yield* remember(path.join(opencodeConfig, "config.json"), globals))
+      result = mergeConfig(result, yield* remember(path.join(opencodeConfig, "opencode.json"), globals))
+      result = mergeConfig(result, yield* remember(path.join(opencodeConfig, "opencode.jsonc"), globals))
       // testagent_change end
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "config.json")))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "opencode.json")))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "opencode.jsonc")))
+      result = mergeConfig(result, yield* remember(path.join(Global.Path.config, "config.json"), globals)) // testagent_change
+      result = mergeConfig(result, yield* remember(path.join(Global.Path.config, "opencode.json"), globals)) // testagent_change
+      result = mergeConfig(result, yield* remember(path.join(Global.Path.config, "opencode.jsonc"), globals)) // testagent_change
       // testagent_change start
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "testagent.json")))
-      result = mergeConfig(result, yield* loadFile(path.join(Global.Path.config, "testagent.jsonc")))
+      result = mergeConfig(result, yield* remember(path.join(Global.Path.config, "testagent.json"), globals))
+      result = mergeConfig(result, yield* remember(path.join(Global.Path.config, "testagent.jsonc"), globals))
       // testagent_change end
 
       const legacy = path.join(Global.Path.config, "config")
@@ -728,13 +780,12 @@ export const layer = Layer.effect(
         const auth = yield* authSvc.all().pipe(Effect.orDie)
 
         // testagent_change start - wrap loadFile to capture errors as warnings
-        const loadFileCatching = (filepath: string) =>
-          loadFile(filepath).pipe(
-            Effect.catchDefect((err) => {
-              caughtWarning(warnings, filepath, err)
-              return Effect.logError("配置文件加载失败", { filepath, err }).pipe(Effect.as({} as Info))
-            }),
-          )
+        const last = yield* InstanceState.get(history)
+        const visited = new Set<string>()
+        const loadFileCatching = (filepath: string) => {
+          visited.add(filepath)
+          return remember(filepath, last, warnings)
+        }
 
         const loadConfigCatching = (text: string, opts: { path: string } | { dir: string; source: string }) =>
           loadConfig(text, opts).pipe(
@@ -845,6 +896,12 @@ export const layer = Layer.effect(
         }
 
         const global = yield* getGlobal()
+        // testagent_change start - 全局来源也要和该目录上次见到的值比较，不能用别的目录刚刷新的版本。
+        for (const [file, info] of globals) {
+          visited.add(file)
+          last.set(file, info)
+        }
+        // testagent_change end
         yield* merge(Global.Path.config, global, "global")
 
         if (Flag.OPENCODE_CONFIG) {
@@ -905,28 +962,40 @@ export const layer = Layer.effect(
 
           yield* ensureGitignore(dir).pipe(Effect.orDie)
 
-          const dep = yield* npmSvc
-            .install(dir, {
-              add: [
-                {
-                  name: "@opencode-ai/plugin",
-                  version: "1.4.3", // testagent_change - always use fixed version 1.4.3
-                },
-              ],
-            })
-            .pipe(
-              Effect.exit,
-              Effect.tap((exit) =>
-                Exit.isFailure(exit)
-                  ? Effect.sync(() => {
-                      log.warn("background dependency install failed", { dir, error: String(exit.cause) })
-                    })
-                  : Effect.void,
-              ),
-              Effect.asVoid,
-              Effect.forkDetach,
-            )
-          deps.push(dep)
+          // testagent_change start - 只有该目录真的声明了本地插件入口才需要装依赖。
+          // 之前无条件安装会让每个带 .opencode/.testagent 的目录在每次配置缓存重建时
+          // 都起一次 npm 安装；并发安装触发 flock 竞争，源不可达时还会长期挂起，
+          // 进而卡住插件的 waitForDependencies 和热重载批次。
+          const locals = yield* Effect.promise(() => ConfigPlugin.load(dir)).pipe(
+            Effect.catchDefect(() => Effect.succeed([] as ConfigPlugin.Spec[])),
+          )
+          if (locals.length === 0) {
+            // 目录里没有插件入口，跳过安装，继续加载其他配置源
+          } else {
+            const dep = yield* npmSvc
+              .install(dir, {
+                add: [
+                  {
+                    name: "@opencode-ai/plugin",
+                    version: "1.4.3", // testagent_change - always use fixed version 1.4.3
+                  },
+                ],
+              })
+              .pipe(
+                Effect.exit,
+                Effect.tap((exit) =>
+                  Exit.isFailure(exit)
+                    ? Effect.sync(() => {
+                        log.warn("background dependency install failed", { dir, error: String(exit.cause) })
+                      })
+                    : Effect.void,
+                ),
+                Effect.asVoid,
+                Effect.forkDetach,
+              )
+            deps.push(dep)
+          }
+          // testagent_change end
 
           // testagent_change start - capture command/agent/plugin load errors as warnings
           result.command = mergeDeep(
@@ -1087,6 +1156,7 @@ export const layer = Layer.effect(
           result.small_model = "test-llm/Economy"
         }
 
+        for (const file of last.keys()) if (!visited.has(file)) last.delete(file) // testagent_change - 已删除的来源不能在下次语法错误时复活
         return {
           config: result,
           directories,
@@ -1141,8 +1211,13 @@ export const layer = Layer.effect(
     })
 
     const waitForDependencies = Effect.fn("Config.waitForDependencies")(function* () {
+      // testagent_change - 依赖安装是尽力而为：源不可达或安装卡住时不能让插件加载永远等下去，
+      // 否则热重载批次不会收敛，手动重载也会一直返回失败。
       yield* InstanceState.useEffect(state, (s) =>
-        Effect.forEach(s.deps, Fiber.join, { concurrency: "unbounded" }).pipe(Effect.asVoid),
+        Effect.forEach(s.deps, (dep) => Fiber.join(dep).pipe(Effect.timeout(DEPENDENCY_TIMEOUT)), {
+          concurrency: "unbounded",
+          discard: true,
+        }).pipe(Effect.ignore),
       )
     })
 
@@ -1150,16 +1225,12 @@ export const layer = Layer.effect(
       const dir = yield* InstanceState.directory
       const file = path.join(dir, "config.json")
       const existing = yield* loadFile(file)
-      yield* fs
-        .writeFileString(
-          file,
-          JSON.stringify(
-            stripNulls(mergeDeep(writable(existing), writable(config)) as Record<string, unknown>),
-            null,
-            2,
-          ),
-        )
-        .pipe(Effect.orDie)
+      const content = JSON.stringify(
+        stripNulls(mergeDeep(writable(existing), writable(config)) as Record<string, unknown>),
+        null,
+        2,
+      )
+      yield* fs.writeFileString(file, content).pipe(Effect.orDie)
     })
 
     const invalidate = Effect.fn("Config.invalidate")(function* () {
@@ -1217,7 +1288,9 @@ export const layer = Layer.effect(
         const cleaned = withoutNulls(merged)
         const serialized = JSON.stringify(cleaned, null, 2)
         changed = serialized !== before
-        if (changed) yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
+        if (changed) {
+          yield* fs.writeFileString(file, serialized).pipe(Effect.orDie)
+        }
         next = cleaned
       } else {
         // Apply the patch with null sentinels intact so patchJsonc can
@@ -1229,7 +1302,9 @@ export const layer = Layer.effect(
         // deletion sentinels that patchJsonc wrote as null values.
         next = withoutNulls(parsed)
         changed = updated !== before
-        if (changed) yield* fs.writeFileString(file, updated).pipe(Effect.orDie)
+        if (changed) {
+          yield* fs.writeFileString(file, updated).pipe(Effect.orDie)
+        }
       }
 
       // testagent_change start: Invalidate cache when config changed or when callers explicitly send an empty patch
@@ -1251,13 +1326,31 @@ export const layer = Layer.effect(
       } else {
         yield* Effect.logInfo("config unchanged, skipping cache invalidation", { changed, force })
       }
+      // 重试相同内容也应等候前次未完成的刷新；已生效的目录按自己的快照去重。
+      // testagent_change - 单个目录卡住不能把全局写入（以及整个服务端）一起拖住：
+      // 等待有上限，超时只记录日志，写入本身仍然成功返回。
+      if (!force) {
+        yield* Effect.forEach(
+          [...listeners],
+          (notify) =>
+            notify(file).pipe(
+              Effect.timeout(WRITE_NOTIFY_TIMEOUT),
+              Effect.catchTag("TimeoutError", () =>
+                Effect.logWarning("等待目录处理全局配置写入超时，已跳过", { file }),
+              ),
+            ),
+          { concurrency: "unbounded", discard: true },
+        )
+      }
       // testagent_change end
       return { info: next, changed }
-    })
+    }, writes.withPermits(1)) // testagent_change
 
     return Service.of({
       get,
       getGlobal,
+      onWrite, // testagent_change
+      compare, // testagent_change
       getConsoleState,
       update,
       updateGlobal,
