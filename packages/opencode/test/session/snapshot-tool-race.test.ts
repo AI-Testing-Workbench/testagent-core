@@ -161,6 +161,8 @@ function makeHttp() {
 const it = testEffect(makeHttp())
 
 const providerCfg = (url: string) => ({
+  // testagent_change - 检查点默认已改为关闭，本测试需要开启快照验证 diff
+  snapshot: true as const,
   provider: {
     test: {
       name: "Test",

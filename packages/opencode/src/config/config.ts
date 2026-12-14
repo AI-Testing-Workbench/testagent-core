@@ -170,7 +170,9 @@ export const Info = Schema.Struct({
   ),
   snapshot: Schema.optional(Schema.Boolean).annotate({
     description:
-      "Enable or disable snapshot tracking. When false, filesystem snapshots are not recorded and undoing or reverting will not undo/redo file changes. Defaults to true.",
+      // testagent_change start - 检查点默认关闭
+      "Enable or disable snapshot tracking. When false (the default), filesystem snapshots are not recorded and reverting to a checkpoint only rolls back the conversation, not file changes. Set to true to enable file restore on revert. Git repositories only.",
+    // testagent_change end
   }),
   // User-facing plugin config is stored as Specs; provenance gets attached later while configs are merged.
   plugin: Schema.optional(Schema.mutable(Schema.Array(ConfigPlugin.Spec))),

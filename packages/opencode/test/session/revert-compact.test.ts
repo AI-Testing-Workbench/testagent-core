@@ -545,7 +545,8 @@ describe("revert + compact workflow", () => {
           expect(yield* read(path.join(dir, "b.txt"))).toBe("b2")
           expect(yield* read(path.join(dir, "c.txt"))).toBe("c3")
         }),
-      { git: true },
+      // testagent_change - 检查点默认关闭，文件还原测试需显式开启 snapshot
+      { git: true, config: { snapshot: true } },
     ),
   )
 
@@ -633,7 +634,8 @@ describe("revert + compact workflow", () => {
           expect((yield* session.get(sid)).revert).toBeUndefined()
           expect(yield* read(path.join(dir, "a.txt"))).toBe("a3")
         }),
-      { git: true },
+      // testagent_change - 检查点默认关闭，文件还原测试需显式开启 snapshot
+      { git: true, config: { snapshot: true } },
     ),
   )
 })
