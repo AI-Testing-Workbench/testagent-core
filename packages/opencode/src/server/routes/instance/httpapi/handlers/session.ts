@@ -142,6 +142,28 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       return yield* summary.diff({ sessionID: ctx.params.sessionID, messageID: ctx.query.messageID })
     })
 
+    // testagent_change start - cap oversized text/reasoning bodies in HTTP
+    // responses: a pathological multi-hundred-MB assistant part would otherwise
+    // be stringified, transferred, and parsed whole on every client (extension
+    // host memory spike + slow history opens). Storage keeps the full content;
+    // the window matches the webview display cap (slim-metadata TEXT_DISPLAY_CAP).
+    const DISPLAY_TEXT_CAP = 512 * 1024
+    const DISPLAY_TEXT_MARK = "…[内容过长，仅显示末尾 512KB，完整内容已保存]\n"
+    const capParts = (items: MessageV2.WithParts[]) =>
+      items.map((item) => ({
+        ...item,
+        parts: item.parts.map((part) => {
+          if ((part.type === "text" || part.type === "reasoning") && part.text.length > DISPLAY_TEXT_CAP) {
+            return {
+              ...part,
+              text: DISPLAY_TEXT_MARK + part.text.slice(-(DISPLAY_TEXT_CAP - DISPLAY_TEXT_MARK.length)),
+            } as typeof part
+          }
+          return part
+        }),
+      }))
+    // testagent_change end
+
     const messages = Effect.fn("SessionHttpApi.messages")(function* (ctx: {
       params: { sessionID: SessionID }
       query: typeof MessagesQuery.Type
@@ -176,15 +198,16 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       })
       // testagent_change end
       if (ctx.query.limit === undefined || ctx.query.limit === 0) {
-        const items = yield* session.messages({ sessionID: ctx.params.sessionID })
-        // testagent_change start - diagnose history session message loading
+        // testagent_change start - 全量加载改为单页有界读取:stream() 会把整会话
+        // 全部消息累积在内存再序列化,超大会话同样会 OOM;page 走 hydrate 的
+        // 单 part/整页预算兜底,峰值内存有界。取最近 1000 条消息。
+        const page = MessageV2.page({ sessionID: ctx.params.sessionID, limit: 1000 })
         log.info("messages loaded full", {
           sessionID: ctx.params.sessionID,
-          count: items.length,
+          count: page.items.length,
         })
+        return HttpServerResponse.jsonUnsafe(capParts(page.items))
         // testagent_change end
-        // testagent_change - return stored history as-is; old sessions can contain legacy part shapes
-        return HttpServerResponse.jsonUnsafe(items)
       }
 
       const page = MessageV2.page({
@@ -200,8 +223,8 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       })
       // testagent_change end
       if (!page.cursor) {
-        // testagent_change - return stored history as-is; old sessions can contain legacy part shapes
-        return HttpServerResponse.jsonUnsafe(page.items)
+        // testagent_change - return stored history as-is (capped text bodies); old sessions can contain legacy part shapes
+        return HttpServerResponse.jsonUnsafe(capParts(page.items))
       }
 
       const request = yield* HttpServerRequest.HttpServerRequest
@@ -210,7 +233,7 @@ export const sessionHandlers = HttpApiBuilder.group(InstanceHttpApi, "session", 
       const url = Option.getOrElse(HttpServerRequest.toURL(request), () => new URL(request.url, "http://localhost"))
       url.searchParams.set("limit", ctx.query.limit.toString())
       url.searchParams.set("before", page.cursor)
-      return HttpServerResponse.jsonUnsafe(page.items, {
+      return HttpServerResponse.jsonUnsafe(capParts(page.items), {
         headers: {
           "Access-Control-Expose-Headers": "Link, X-Next-Cursor",
           Link: `<${url.toString()}>; rel="next"`,

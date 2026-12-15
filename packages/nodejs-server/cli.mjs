@@ -26,6 +26,17 @@ if (values.password) {
 
 await Log.init({ level: "INFO" })
 
+// Memory watchdog: log RSS/heap every 30s to stderr so OOM crashes (and whether
+// memory actually climbs) can be traced from the Extension Host output.
+// Forwarded by NodeServerManager's stderr handler.
+const memlog = setInterval(() => {
+  const m = process.memoryUsage()
+  process.stderr.write(
+    `[TestAgent] mem rss=${Math.round(m.rss / 1048576)}MB heap=${Math.round(m.heapUsed / 1048576)}/${Math.round(m.heapTotal / 1048576)}MB ext=${Math.round(m.external / 1048576)}MB\n`,
+  )
+}, 30000)
+memlog.unref()
+
 // Database migration check
 const xdgData = process.env.XDG_DATA_HOME || join(homedir(), ".local", "share")
 const dataDir = join(xdgData, "testagent")
