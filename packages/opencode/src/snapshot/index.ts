@@ -206,7 +206,7 @@ export const layer: Layer.Layer<
 
         const enabled = Effect.fnUntraced(function* () {
           if (state.vcs !== "git") return false
-          return (yield* config.get()).snapshot !== false
+          return (yield* config.get()).snapshot === true // testagent_change - 检查点默认关闭：仅显式 true 才启用
         })
 
         const excludes = Effect.fnUntraced(function* () {
