@@ -19,6 +19,7 @@ import { evaluate as evalRule } from "./evaluate"
 import { PermissionID } from "./schema"
 // testagent_change start - YOLO 模式状态（进程级纯模块，无 Effect 上下文依赖）
 import { Yolo } from "@/testagent/yolo"
+import { PermissionWait } from "@/testagent/permission-wait" // testagent_change - 仅真实弹窗才记权限等待
 // testagent_change end
 
 const log = Log.create({ service: "permission" })
@@ -218,6 +219,7 @@ export const layer = Layer.effect(
 
       if (!needsAsk) return
 
+      PermissionWait.begin(request.sessionID) // testagent_change - 仅在真正弹出确认时开始计时
       const id = request.id ?? PermissionID.ascending()
       const info = Schema.decodeUnknownSync(Request)({
         id,
