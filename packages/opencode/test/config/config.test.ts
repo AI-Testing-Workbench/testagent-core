@@ -261,6 +261,54 @@ test("updates global config and omits empty shell key in jsonc", async () => {
   }
 })
 
+test("global update accepts null variant delete sentinel without persisting null", async () => {
+  await using tmp = await tmpdir({
+    init: async (dir) => {
+      await Filesystem.write(
+        path.join(dir, "opencode.json"),
+        JSON.stringify({
+          $schema: "https://opencode.ai/config.json",
+          provider: {
+            demo: {
+              name: "Demo",
+              models: {
+                m: { name: "M", reasoning: true, variants: { old: { reasoningEffort: "high" }, low: { reasoningEffort: "low" } } },
+              },
+            },
+          },
+        }),
+      )
+    },
+  })
+
+  const prev = Global.Path.config
+  ;(Global.Path as { config: string }).config = tmp.path
+  await clear(true)
+
+  try {
+    // 前端编辑时把被删除/重命名的变体发送为 null 哨兵
+    const updated = await saveGlobal({
+      provider: {
+        demo: {
+          name: "Demo",
+          models: {
+            m: { name: "M", reasoning: true, variants: { old: null as any, low: { reasoningEffort: "low" } } },
+          },
+        },
+      },
+    })
+    expect(updated.provider?.demo?.models?.m?.variants).toEqual({ low: { reasoningEffort: "low" } })
+
+    const written = await Filesystem.readJson<{ provider?: Record<string, any> }>(path.join(tmp.path, "opencode.json"))
+    const variants = written.provider?.demo?.models?.m?.variants
+    expect(variants?.old).toBeUndefined()
+    expect(variants?.low).toEqual({ reasoningEffort: "low" })
+  } finally {
+    ;(Global.Path as { config: string }).config = prev
+    await clear(true)
+  }
+})
+
 test("empty global update invalidates cached global config", async () => {
   await using tmp = await tmpdir({
     init: async (dir) => {
