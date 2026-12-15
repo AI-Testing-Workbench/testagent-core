@@ -87,6 +87,19 @@ import { SessionTable } from "./session.sql"
 // @ts-ignore
 globalThis.AI_SDK_LOG_WARNINGS = false
 
+// testagent_change start - 无人值守 override 条目的消费降级判定：
+// 无人值守条目（permission 含 {allow, *, *} 通配规则）在 subtask part 消费后降级保留
+// permission-only（父会话汇总步/后续步仍拿得到全权限规则，prompt 不串台）；
+// 其余条目（有值守，来自 agent-config 用户配置）维持一次性清除，语义不变。
+// 已知边界：用户配置字面 {allow,*,*} 通配 allow 会被一并降级保留（方向更宽松、
+// 仍在用户明示授权内）。
+export function isUnattendedOverrideEntry(entry?: {
+  permission?: { permission: string; pattern: string; action: "allow" | "deny" | "ask" }[]
+}): boolean {
+  return entry?.permission?.some((r) => r.action === "allow" && r.permission === "*" && r.pattern === "*") === true
+}
+// testagent_change end
+
 const STRUCTURED_OUTPUT_DESCRIPTION = `Use this tool to return your final response in the requested structured format.
 
 IMPORTANT:
@@ -673,7 +686,16 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       if (!sessionOverride) {
         sessionOverride = yield* agents.getSessionOverride(sessionID)
         if (sessionOverride) {
-          yield* agents.clearSessionOverride({ sessionID })
+          // 无人值守条目（permission 含通配 allow）降级保留 permission-only，
+          // 父会话后续步（汇总/自发派生）仍可用；其余条目维持原「一次性清除」语义。
+          if (isUnattendedOverrideEntry(sessionOverride)) {
+            yield* agents.setSessionOverride({
+              sessionID,
+              permission: sessionOverride.permission,
+            })
+          } else {
+            yield* agents.clearSessionOverride({ sessionID })
+          }
         }
       }
       // testagent_change end
@@ -2085,12 +2107,20 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         }
       }
 
-      // testagent_change start - 并发批次统一消费 override：读一次 + 立即清除
+      // testagent_change start - 并发批次统一消费 override：读一次 + 条件降级
       // 父 session override 是单条 Map 记录，N 个 handleSubtask 并发各读各清会丢；
-      // 这里一次性快照后下发到每个 subtask，清除保证父会话自身 runLoop(line 1642) 不再读到而误应用。
+      // 这里一次性快照后下发到每个 subtask。无人值守条目降级保留 permission-only
+      // （父会话汇总步/后续步仍拿得到全权限规则），其余条目维持清除（有值守语义不变）。
       const batchOverride = yield* agents.getSessionOverride(sessionID)
       if (batchOverride) {
-        yield* agents.clearSessionOverride({ sessionID })
+        if (isUnattendedOverrideEntry(batchOverride)) {
+          yield* agents.setSessionOverride({
+            sessionID,
+            permission: batchOverride.permission,
+          })
+        } else {
+          yield* agents.clearSessionOverride({ sessionID })
+        }
       }
       // testagent_change end
 

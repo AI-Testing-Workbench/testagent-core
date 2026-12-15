@@ -62,6 +62,34 @@ function resolveSubagentModel(
 }
 // testagent_change end
 
+// testagent_change start - 子会话 override 继承回退：subtask part 路径经 extra.override 显式下发；
+// 主模型自发调 task 时 extra 无该字段 → 回退读父会话 override 条目（只读不清除），
+// 仅继承 permission（不带 prompt/数值，避免父级人格串到模型自选的子代理上）
+/** agent override 条目形状（与 Agent.setSessionOverride payload 一致） */
+export type TaskOverrideEntry = {
+  prompt?: string
+  permission?: Permission.Ruleset
+  temperature?: number
+  topP?: number
+  steps?: number
+}
+
+/**
+ * 子会话继承的 override 条目解析（纯函数，供单测）：
+ * extraOverride 优先；缺失时取父条目 permission-only；均无 → undefined（子会话维持基线权限）。
+ */
+export function resolveTaskOverride(
+  extraOverride: TaskOverrideEntry | undefined,
+  parentEntry: TaskOverrideEntry | undefined,
+): TaskOverrideEntry | undefined {
+  if (extraOverride) return extraOverride
+  if (parentEntry?.permission && parentEntry.permission.length > 0) {
+    return { permission: parentEntry.permission }
+  }
+  return undefined
+}
+// testagent_change end
+
 export const TaskTool = Tool.define(
   id,
   Effect.gen(function* () {
@@ -139,9 +167,18 @@ export const TaskTool = Tool.define(
         }))
 
       // testagent_change start - apply per-stage subagent override to child session
-      const override = (ctx.extra?.override as
-        | { prompt?: string; permission?: Permission.Ruleset; temperature?: number; topP?: number; steps?: number }
-        | undefined)
+      // subtask part 路径经 extra.override 显式下发；主模型自发调 task 时 extra 无该字段，
+      // 回退读父会话 override 条目（只读不清除），只继承 permission。
+      let override = resolveTaskOverride(
+        ctx.extra?.override as
+          | { prompt?: string; permission?: Permission.Ruleset; temperature?: number; topP?: number; steps?: number }
+          | undefined,
+        undefined,
+      )
+      if (!override) {
+        // 仅在 extra 未显式下发时读父条目（避免设计内路径的多余 Map 读）
+        override = resolveTaskOverride(undefined, yield* agent.getSessionOverride(ctx.sessionID))
+      }
       if (override) {
         if (override.permission && override.permission.length > 0) {
           // 追加覆盖：基准权限 + override 规则在末尾（findLast 后到者优先）

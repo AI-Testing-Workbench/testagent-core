@@ -487,13 +487,21 @@ export const layer: Layer.Layer<
             }
 
             const agent = yield* agents.get(ctx.assistantMessage.agent)
+            // testagent_change start - doom_loop 询问的 ruleset 合并本会话 override 条目（只读不清除）：
+            // 无人值守条目（通配 allow）在链尾压制 → 自动放行；有值守条目几乎不含 doom_loop
+            // 规则 → findLast 无匹配，回落 ask，行为不变
+            const sessionOverride = yield* agents.getSessionOverride(ctx.assistantMessage.sessionID)
+            const doomLoopRuleset = sessionOverride?.permission && sessionOverride.permission.length > 0
+              ? Permission.merge(agent.permission, sessionOverride.permission)
+              : agent.permission
+            // testagent_change end
             yield* permission.ask({
               permission: "doom_loop",
               patterns: [value.toolName],
               sessionID: ctx.assistantMessage.sessionID,
               metadata: { tool: value.toolName, input: value.input },
               always: [value.toolName],
-              ruleset: agent.permission,
+              ruleset: doomLoopRuleset,
             }).pipe(Effect.ensuring(PermissionWait.record(session.updateMessage, ctx.assistantMessage)))
             return
           }
