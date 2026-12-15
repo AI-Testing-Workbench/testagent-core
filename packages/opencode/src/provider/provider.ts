@@ -1328,10 +1328,12 @@ const layer: Layer.Layer<
               variants: {},
             }
             const merged = mergeDeep(ProviderTransform.variants(parsedModel), model.variants ?? {})
+            // testagent_change start - variants 值可能为 null（删除哨兵），过滤掉后再读取 disabled
             parsedModel.variants = mapValues(
-              pickBy(merged, (v) => !v.disabled),
-              (v) => omit(v, ["disabled"]),
+              pickBy(merged, (v) => !!v && !v.disabled),
+              (v) => omit(v!, ["disabled"]),
             )
+            // testagent_change end
             parsed.models[modelID] = parsedModel
           }
           database[providerID] = parsed
@@ -1461,10 +1463,12 @@ const layer: Layer.Layer<
             const configVariants = configProvider?.models?.[modelID]?.variants
             if (configVariants && model.variants) {
               const merged = mergeDeep(model.variants, configVariants)
+              // testagent_change start - variants 值可能为 null（删除哨兵），过滤掉后再读取 disabled
               model.variants = mapValues(
-                pickBy(merged, (v) => !v.disabled),
-                (v) => omit(v, ["disabled"]),
+                pickBy(merged, (v) => !!v && !v.disabled),
+                (v) => omit(v!, ["disabled"]),
               )
+              // testagent_change end
             }
           }
 
