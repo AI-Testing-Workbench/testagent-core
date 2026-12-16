@@ -60,7 +60,6 @@ import { PermissionWait } from "@/testagent/permission-wait" // testagent_change
 // testagent_change end
 import { SessionStatus, type IdleReason } from "./status"
 import { LLM } from "./llm"
-import { thinkingEnabledStore } from "./llm" // testagent_change
 import { Shell } from "@/shell/shell"
 import { ShellID } from "@/tool/shell/id"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
@@ -1462,9 +1461,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           text: (input.parts ?? []).map((p) => (p.type === "text" ? p.text.slice(0, 80) : `[${p.type}]`)),
         })
         // testagent_change end
-        if (input.thinkingEnabled !== undefined) {
-          thinkingEnabledStore.set(input.sessionID, input.thinkingEnabled)
-        }
         const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
         yield* revert.cleanup(session)
         const message = yield* createUserMessage(input)
@@ -2150,9 +2146,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           input.sessionID,
           lastAssistant(input.sessionID),
           Effect.gen(function* () {
-            if (input.thinkingEnabled !== undefined) {
-              thinkingEnabledStore.set(input.sessionID, input.thinkingEnabled)
-            }
             yield* elog.info("resume", { sessionID: input.sessionID, messageID: input.messageID })
 
             // 找到要删除的 assistant 消息，取出它的 parentID（即对应的 user 消息 ID）
@@ -2249,9 +2242,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
     )
 
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
-      if (input.thinkingEnabled !== undefined) {
-        thinkingEnabledStore.set(input.sessionID, input.thinkingEnabled)
-      }
       yield* elog.info("command", { sessionID: input.sessionID, command: input.command, agent: input.agent })
       const cmd = yield* commands.get(input.command)
       if (!cmd) {
