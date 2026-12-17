@@ -1646,8 +1646,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               synthetic: true,
               text:
                 kind === "consecutive"
-                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。"
-                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。",
+                  ? "模型持续输出重复的内容及tool_call参数，已中断工具执行。请总结已有信息再继续下一步。"
+                  : "模型持续间隔输出重复的内容及tool_call参数，已中断工具执行。请总结已有信息再继续下一步。",
               metadata: { kind: "recovery", label: "陷入循环" },
             } satisfies MessageV2.TextPart)
             continue
