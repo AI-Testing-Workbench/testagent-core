@@ -7,6 +7,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { InstanceState } from "@/effect/instance-state"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
 import { Hash } from "@opencode-ai/core/util/hash"
+import { isCloudMode } from "@opencode-ai/core/util/testagent-cloud" // testagent_change
 import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import * as Log from "@opencode-ai/core/util/log"
@@ -309,19 +310,23 @@ export const layer: Layer.Layer<
             Effect.gen(function* () {
               if (!(yield* enabled())) return
               if (!(yield* exists(state.gitdir))) return
-              // testagent_change start - snapshot trees are dangling (hashes live in
-              // session JSON, not refs). `git gc --prune` repacks them and has
-              // corrupted packs on Windows, which breaks local replay materialize.
-              yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"])
-              const pack = path.join(state.gitdir, "objects", "pack")
-              const entries = yield* fs.readDirectoryEntries(pack).pipe(Effect.catch(() => Effect.succeed([])))
-              const stale = entries.filter((entry) => entry.type === "file" && entry.name.startsWith("tmp_pack_"))
-              if (!stale.length) return
-              for (const entry of stale) {
-                yield* remove(path.join(pack, entry.name))
+              // testagent_change start - retain snapshots in cloud sandboxes.
+              if (isCloudMode()) {
+                yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"])
+                return
               }
-              log.info("cleanup", { prune, tmp: stale.length })
+              const auto = yield* git(["--git-dir", state.gitdir, "config", "--local", "--get", "gc.auto"])
+              if (auto.code === 0 && auto.text.trim() === "0") {
+                const reset = yield* git(["--git-dir", state.gitdir, "config", "--local", "--unset-all", "gc.auto"])
+                if (reset.code !== 0) log.warn("failed to restore snapshot auto gc", { stderr: reset.stderr })
+              }
               // testagent_change end
+              const result = yield* git(args(["gc", `--prune=${prune}`]), { cwd: state.directory })
+              if (result.code !== 0) {
+                log.warn("cleanup failed", { exitCode: result.code, stderr: result.stderr })
+                return
+              }
+              log.info("cleanup", { prune })
             }),
           )
         })
@@ -342,7 +347,10 @@ export const layer: Layer.Layer<
                 yield* git(["--git-dir", state.gitdir, "config", "core.fsmonitor", "false"])
                 log.info("initialized")
               }
-              yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"]) // testagent_change
+              // testagent_change - prevent auto gc in cloud sandboxes.
+              if (isCloudMode()) {
+                yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"])
+              }
               // testagent_change start - add 失败时不要 write-tree。
               // 之前无论如何都会 write-tree，而 git add 失败后索引停留在旧状态，
               // write-tree 返回的是上一次的树哈希，快照会静默变成陈旧数据。
