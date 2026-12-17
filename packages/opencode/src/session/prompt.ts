@@ -1931,7 +1931,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             }
 
             // testagent_change start - processor 返回 recovery 时注入用户消息续跑
-            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败
+            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败、流式思考/正文重复
             // 续跑文案由 processor 按场景写入 handle.recoveryText
             if (result === "recovery") {
               yield* slog.info("检测到需要续跑，自动注入 continuation 消息并继续", {
