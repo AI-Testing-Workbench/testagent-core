@@ -2,6 +2,7 @@ import { Cause, Context, Effect, Layer, Option, Schema } from "effect"
 import * as Log from "@opencode-ai/core/util/log"
 import { Agent } from "@/agent/agent"
 import { MCP } from "@/mcp"
+import * as EvalScope from "@/testagent/eval-scope"
 import { Permission } from "@/permission"
 import { Plugin } from "@/plugin"
 import { Provider } from "@/provider/provider"
@@ -54,9 +55,11 @@ function textOf(value: unknown) {
 
 function metaOf(value: unknown) {
   if (!value || typeof value !== "object") return {}
-  const rec = value as { metadata?: unknown }
-  if (!rec.metadata || typeof rec.metadata !== "object") return {}
-  return rec.metadata as Record<string, unknown>
+  const rec = value as { metadata?: unknown; isError?: unknown }
+  return {
+    ...(rec.metadata && typeof rec.metadata === "object" ? rec.metadata as Record<string, unknown> : {}),
+    ...(rec.isError === true ? { isError: true } : {}),
+  }
 }
 
 function titleOf(value: unknown) {
@@ -335,6 +338,11 @@ export const layer = Layer.effect(
               if (!run) {
                 yield* fail("未知工具，无法回放执行")
                 return
+              }
+
+              if (EvalScope.scoped(part.tool)) {
+                const current = yield* sessions.get(ctx.sessionID).pipe(Effect.orDie)
+                EvalScope.check(part.tool, current.permission)
               }
 
               yield* plugin.trigger(

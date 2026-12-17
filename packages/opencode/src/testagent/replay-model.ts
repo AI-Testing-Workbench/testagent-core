@@ -7,6 +7,8 @@ import type {
   LanguageModelV3Usage,
 } from "@ai-sdk/provider"
 import type { Step } from "./replay-script"
+import type { Provider } from "@/provider/provider"
+import type { ModelID, ProviderID } from "@/provider/schema"
 
 const usage: LanguageModelV3Usage = {
   inputTokens: { total: 0, noCache: 0, cacheRead: 0, cacheWrite: 0 },
@@ -95,6 +97,42 @@ export function create(step: Step): LanguageModelV3 {
         },
       }),
     }),
+  }
+}
+
+// A recorded stream only needs model metadata to build the normal tool loop.
+export function model(pid: ProviderID, id: ModelID): Provider.Model {
+  return {
+    id,
+    providerID: pid,
+    name: id,
+    api: { id, npm: "@ai-sdk/openai-compatible", url: "" },
+    capabilities: {
+      temperature: false,
+      reasoning: true,
+      attachment: true,
+      toolcall: true,
+      interleaved: false,
+      input: { text: true, audio: true, image: true, video: true, pdf: true },
+      output: { text: true, audio: false, image: false, video: false, pdf: false },
+    },
+    cost: { input: 0, output: 0, cache: { read: 0, write: 0 } },
+    limit: { context: 0, output: 0 },
+    status: "active",
+    options: {},
+    headers: {},
+    release_date: "",
+  }
+}
+
+export function provider(model: Provider.Model): Provider.Info {
+  return {
+    id: model.providerID,
+    name: model.providerID,
+    source: "custom",
+    env: [],
+    options: {},
+    models: { [model.id]: model },
   }
 }
 

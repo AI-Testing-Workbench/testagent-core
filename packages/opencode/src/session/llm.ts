@@ -98,18 +98,18 @@ const live: Layer.Layer<
         providerID: input.model.providerID,
       })
 
-      const [fetched, cfg, item, info] = yield* Effect.all(
+      // testagent_change start - recorded output must not initialize or authenticate a real model SDK.
+      const step = ReplayScript.pull(input.sessionID, { small: input.small === true, agent: input.agent.name })
+      const replayed = step ?? (ReplayScript.live(input.sessionID) ? { tools: [], reason: "stop" } : undefined)
+      const [language, cfg, item, info] = yield* Effect.all(
         [
-          provider.getLanguage(input.model),
+          replayed ? Effect.succeed(ReplayModel.create(replayed)) : provider.getLanguage(input.model),
           config.get(),
-          provider.getProvider(input.model.providerID),
-          auth.get(input.model.providerID),
+          replayed ? Effect.succeed(ReplayModel.provider(input.model)) : provider.getProvider(input.model.providerID),
+          replayed ? Effect.succeed(undefined) : auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
       )
-      // testagent_change start - loop replay uses recorded model output
-      const replayed = ReplayScript.pull(input.sessionID, { small: input.small === true, agent: input.agent.name })
-      const language = replayed ? ReplayModel.create(replayed) : fetched
       // testagent_change end
 
       // TODO: move this to a proper hook

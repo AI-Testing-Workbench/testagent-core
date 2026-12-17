@@ -45,6 +45,8 @@ import { Yolo } from "@/testagent/yolo"
 import { YoloPrompt } from "@/testagent/yolo-prompt"
 import { Duration } from "effect"
 import { ReplayScript } from "@/testagent/replay-script"
+import { ReplayModel } from "@/testagent/replay-model" // testagent_change
+import * as EvalScope from "@/testagent/eval-scope" // testagent_change
 
 // YOLO 错误自动续跑：仅瞬态 API/未知流错误可恢复，≤3 次、2s 起指数退避；
 // abort/鉴权/结构化/溢出等确定性失败不复活（交给重试层或按原逻辑终止）
@@ -493,6 +495,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       }
 
       for (const [key, item] of Object.entries(yield* mcp.tools())) {
+        if (!EvalScope.allowed(key, input.session.permission)) continue // testagent_change
         const execute = item.execute
         if (!execute) continue
 
@@ -503,6 +506,12 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           run.promise(
             Effect.gen(function* () {
               const ctx = context(args, opts)
+              // testagent_change start - check again at execution, independently of permission modes
+              if (EvalScope.scoped(key)) {
+                const current = yield* sessions.get(ctx.sessionID).pipe(Effect.orDie)
+                EvalScope.check(key, current.permission)
+              }
+              // testagent_change end
               yield* plugin.trigger(
                 "tool.execute.before",
                 { tool: key, sessionID: ctx.sessionID, callID: opts.toolCallId },
@@ -554,6 +563,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               const truncated = yield* truncate.output(textParts.join("\n\n"), {}, input.agent)
               const metadata = {
                 ...result.metadata,
+                ...(result.isError === true ? { isError: true } : {}), // testagent_change
                 truncated: truncated.truncated,
                 ...(truncated.truncated && { outputPath: truncated.outputPath }),
               }
@@ -954,6 +964,11 @@ NOTE: At any point in time through this workflow you should feel free to ask the
       const exit = yield* provider.getModel(providerID, modelID).pipe(Effect.exit)
       if (Exit.isSuccess(exit)) return exit.value
       const err = Cause.squash(exit.cause)
+      // testagent_change - recorded loop replay can run after its original provider was removed.
+      if (Provider.ModelNotFoundError.isInstance(err) && ReplayScript.live(sessionID)) {
+        yield* elog.info("录制回放使用离线模型描述", { sessionID, providerID, modelID })
+        return ReplayModel.model(providerID, modelID)
+      }
       if (Provider.ModelNotFoundError.isInstance(err)) {
         const hint = err.data.suggestions?.length ? ` Did you mean: ${err.data.suggestions.join(", ")}?` : ""
         yield* bus.publish(Session.Event.Error, {

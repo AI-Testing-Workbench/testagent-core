@@ -3,6 +3,7 @@ import path from "path"
 import { BusEvent } from "@/bus/bus-event"
 import { Bus } from "@/bus"
 import * as Latency from "@/testagent/latency" // testagent_change - 链路探针
+import * as EvalScope from "@/testagent/eval-scope" // testagent_change
 import { Decimal } from "decimal.js"
 import { type ProviderMetadata, type LanguageModelUsage } from "ai"
 import { Flag } from "@opencode-ai/core/flag/flag"
@@ -733,7 +734,10 @@ export const layer: Layer.Layer<Service, never, Bus.Service | Storage.Service | 
       sessionID: SessionID
       permission: Permission.Ruleset
     }) {
-      yield* patch(input.sessionID, { permission: input.permission, time: { updated: Date.now() } })
+      // testagent_change start - preserve the assistant session identity across permission updates
+      const current = yield* get(input.sessionID).pipe(Effect.orDie)
+      yield* patch(input.sessionID, { permission: EvalScope.preserve(current.permission, input.permission), time: { updated: Date.now() } })
+      // testagent_change end
     })
 
     const setRevert = Effect.fn("Session.setRevert")(function* (input: {
