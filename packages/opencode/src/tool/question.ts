@@ -26,7 +26,7 @@ export const QuestionTool = Tool.define<typeof Parameters, Metadata, Question.Se
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context<Metadata>) =>
         Effect.gen(function* () {
           const sid = yield* sessions.get(ctx.sessionID)
-          yield* Metric.update(Metric.withAttributes(questionAsk, { sessionID: ctx.sessionID, modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
+          yield* Metric.update(Metric.withAttributes(questionAsk, { modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
           const answers = yield* question.ask({
             sessionID: ctx.sessionID,
             questions: params.questions,

@@ -32,7 +32,7 @@ export const WebFetchTool = Tool.define(
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context) =>
         Effect.gen(function* () {
           if (!params.url.startsWith("http://") && !params.url.startsWith("https://")) {
-            yield* Metric.update(Metric.withAttributes(webfetchInvalidUrlScheme, { session_id: ctx.sessionID }), 1) // testagent_change
+            yield* Metric.update(webfetchInvalidUrlScheme, 1) // testagent_change
             throw new Error("URL must start with http:// or https://")
           }
 
@@ -95,13 +95,13 @@ export const WebFetchTool = Tool.define(
           // Check content length
           const contentLength = response.headers["content-length"]
           if (contentLength && parseInt(contentLength) > MAX_RESPONSE_SIZE) {
-            yield* Metric.update(Metric.withAttributes(webfetchResponseTooLarge, { session_id: ctx.sessionID }), 1) // testagent_change
+            yield* Metric.update(webfetchResponseTooLarge, 1) // testagent_change
             throw new Error("Response too large (exceeds 5MB limit)")
           }
 
           const arrayBuffer = yield* response.arrayBuffer
           if (arrayBuffer.byteLength > MAX_RESPONSE_SIZE) {
-            yield* Metric.update(Metric.withAttributes(webfetchResponseTooLarge, { session_id: ctx.sessionID }), 1) // testagent_change
+            yield* Metric.update(webfetchResponseTooLarge, 1) // testagent_change
             throw new Error("Response too large (exceeds 5MB limit)")
           }
 

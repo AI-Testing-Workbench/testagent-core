@@ -119,11 +119,11 @@ export const EditTool = Tool.define(
 
               const info = yield* afs.stat(filePath).pipe(Effect.catch(() => Effect.succeed(undefined)))
               if (!info) {
-                yield* Metric.update(Metric.withAttributes(editFileNotFound, { session_id: ctx.sessionID }), 1) // testagent_change
+                yield* Metric.update(editFileNotFound, 1) // testagent_change
                 throw new Error(`File ${filePath} not found`)
               }
               if (info.type === "Directory") {
-                yield* Metric.update(Metric.withAttributes(editPathIsDirectory, { session_id: ctx.sessionID }), 1) // testagent_change
+                yield* Metric.update(editPathIsDirectory, 1) // testagent_change
                 throw new Error(`Path is a directory, not a file: ${filePath}`)
               }
               const source = yield* Bom.readFile(afs, filePath)

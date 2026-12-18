@@ -25,7 +25,7 @@ export const SkillTool = Tool.define(
         Effect.gen(function* () {
           const info = yield* skill.get(params.name)
           if (!info) {
-            yield* Metric.update(Metric.withAttributes(skillNotFound, { session_id: ctx.sessionID, skill_name: params.name }), 1) // testagent_change
+            yield* Metric.update(Metric.withAttributes(skillNotFound, { skill_name: params.name }), 1) // testagent_change
             const all = yield* skill.all()
             const available = all.map((item) => item.name).join(", ")
             throw new Error(`Skill "${params.name}" not found. Available skills: ${available || "none"}`)

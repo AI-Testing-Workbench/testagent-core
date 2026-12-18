@@ -362,7 +362,7 @@ const live: Layer.Layer<
         : undefined
 
       yield* Metric.update(
-        Metric.withAttributes(llmRequest, { sessionID: input.sessionID, providerID: input.model.providerID, modelID: input.model.id }),
+        Metric.withAttributes(llmRequest, { providerID: input.model.providerID, modelID: input.model.id }),
         1,
       ) // testagent_change
       return streamText({

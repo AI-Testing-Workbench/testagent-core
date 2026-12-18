@@ -18,7 +18,7 @@ export const InvalidTool = Tool.define(
       execute: (params: { tool: string; error: string }, ctx: Tool.Context) =>
         Effect.gen(function* () {
           const sid = yield* sessions.get(ctx.sessionID)
-          yield* Metric.update(Metric.withAttributes(failInvalidArgs, { session_id: ctx.sessionID, modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
+          yield* Metric.update(Metric.withAttributes(failInvalidArgs, { modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
           return {
             title: "Invalid Tool",
             output: `The arguments provided to the tool are invalid: ${params.error}`,

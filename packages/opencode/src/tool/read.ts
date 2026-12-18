@@ -71,7 +71,7 @@ export const ReadTool = Tool.define(
         )
       }
 
-      yield* Metric.update(Metric.withAttributes(readFileNotFound, { session_id: ctx.sessionID }), 1) // testagent_change
+      yield* Metric.update(readFileNotFound, 1) // testagent_change
       return yield* Effect.fail(new Error(`File not found: ${filepath}`))
     })
 

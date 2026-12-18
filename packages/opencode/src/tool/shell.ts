@@ -848,7 +848,7 @@ export const ShellTool = Tool.define(
 
       let output = end.text
       if (!output) {
-        yield* Metric.update(Metric.withAttributes(shellNoOutput, { session_id: ctx.sessionID }), 1) // testagent_change
+        yield* Metric.update(shellNoOutput, 1) // testagent_change
         output = "(no output)"
       }
 

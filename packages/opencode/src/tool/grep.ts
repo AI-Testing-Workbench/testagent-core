@@ -73,7 +73,7 @@ export const GrepTool = Tool.define(
             signal: ctx.abort,
           })
           if (result.items.length === 0) {
-            yield* Metric.update(Metric.withAttributes(grepNoFilesFound, { session_id: ctx.sessionID }), 1) // testagent_change
+            yield* Metric.update(grepNoFilesFound, 1) // testagent_change
             return empty
           }
 

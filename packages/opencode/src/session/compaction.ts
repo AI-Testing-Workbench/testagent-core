@@ -598,7 +598,7 @@ export const layer: Layer.Layer<
           include: selected.tail_start_id,
         })
         yield* bus.publish(Event.Compacted, { sessionID: input.sessionID })
-        yield* Metric.update(Metric.withAttributes(sessionCompacted, { sessionID: input.sessionID, modelID: model.id, providerID: model.providerID }), 1)
+        yield* Metric.update(Metric.withAttributes(sessionCompacted, { modelID: model.id, providerID: model.providerID }), 1)
         // //testagent_change start
         let afterTokens = 0
         if (selected.tail_start_id) {
@@ -606,7 +606,7 @@ export const layer: Layer.Layer<
           if (tailIdx >= 0) afterTokens = yield* estimate({ messages: input.messages.slice(tailIdx), model })
         }
         if (summary) afterTokens += Token.estimate(summary)
-        const compAttrs = { sessionID: input.sessionID, compactionID: input.parentID, modelID: model.id, providerID: model.providerID }
+        const compAttrs = { modelID: model.id, providerID: model.providerID }
         yield* Metric.update(Metric.withAttributes(compactionTokensBefore, compAttrs), beforeTokens)
         yield* Metric.update(Metric.withAttributes(compactionTokensAfter, compAttrs), afterTokens)
         // testagent_change start - 压缩后诊断日志：对比压缩前后 token，便于分析连续压缩

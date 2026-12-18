@@ -95,7 +95,7 @@ export const GlobTool = Tool.define(
 
           const output = []
           if (files.length === 0) {
-            yield* Metric.update(Metric.withAttributes(globNoFilesFound, { session_id: ctx.sessionID }), 1) // testagent_change
+            yield* Metric.update(globNoFilesFound, 1) // testagent_change
             output.push("No files found")
           }
           if (files.length > 0) {

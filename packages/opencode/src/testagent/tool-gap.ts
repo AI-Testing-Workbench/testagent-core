@@ -15,8 +15,8 @@
  * 注意：question 工具、权限确认等「等待用户」发生在工具 execute 期间，
  * done() 只有在工具真正完成后才记录，因此等待时间不计入本间隙（会算在工具耗时里）。
  *
- * 上报方式：OTLP counter `session.tool_to_llm.total`（见 observability.ts），
- * 每个 step 增量累加一次；按 sessionID 求和即会话汇总耗时。
+ * 上报方式：OTLP histogram `session.tool_to_llm.duration`（见 observability.ts），
+ * 每个 step 记录一次分布，不再带 sessionID（会话明细见 session summary 日志）。
  *
  * 开关：默认开启；设置 TESTAGENT_LATENCY=0 可关闭。
  */

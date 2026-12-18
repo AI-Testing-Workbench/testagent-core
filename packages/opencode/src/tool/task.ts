@@ -75,7 +75,7 @@ export const TaskTool = Tool.define(
     ) {
       const cfg = yield* config.get()
       const sid = yield* sessions.get(ctx.sessionID)
-      yield* Metric.update(Metric.withAttributes(taskCall, { sessionID: ctx.sessionID, subagent_type: params.subagent_type, modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
+      yield* Metric.update(Metric.withAttributes(taskCall, { subagent_type: params.subagent_type, modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
 
       if (!ctx.extra?.bypassAgentCheck) {
         yield* ctx.ask({
@@ -91,7 +91,7 @@ export const TaskTool = Tool.define(
 
       const next = yield* agent.get(params.subagent_type)
       if (!next) {
-        yield* Metric.update(Metric.withAttributes(taskUnknownAgentType, { session_id: ctx.sessionID, subagent_type: params.subagent_type }), 1) // testagent_change
+        yield* Metric.update(Metric.withAttributes(taskUnknownAgentType, { subagent_type: params.subagent_type }), 1) // testagent_change
         return yield* Effect.fail(new Error(`Unknown agent type: ${params.subagent_type} is not a valid agent type`))
       }
 

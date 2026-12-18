@@ -40,7 +40,7 @@ import {
   tokenCacheWrite,
   tokenTotal,
   sessionLlmDuration,
-  toolToLlmTotal, // testagent_change
+  toolToLlmDuration, // testagent_change - histogram，替代按 sessionID 打点的 counter
   modelOutputAbnormal, // testagent_change
   modelColonTerminated, // testagent_change
   modelAbnormalRecovery, // testagent_change
@@ -309,7 +309,6 @@ export const layer: Layer.Layer<
         } else {
           yield* Metric.update(
             Metric.withAttributes(failExecution, {
-              sessionID: ctx.sessionID,
               modelID: input.model.id,
               providerID: input.model.providerID,
             }),
@@ -402,9 +401,9 @@ export const layer: Layer.Layer<
             } satisfies MessageV2.ToolPart)
             yield* Metric.update(
               Metric.withAttributes(callTotal, {
-                sessionID: ctx.sessionID,
                 modelID: input.model.id,
                 providerID: input.model.providerID,
+                "tool.name": value.toolName,
               }),
               1,
             ) // testagent_change
@@ -629,7 +628,6 @@ export const layer: Layer.Layer<
               if (writeInvalid.length > 0) {
                 yield* Metric.update(
                   Metric.withAttributes(modelInvalidJsonHint, {
-                    sessionID: ctx.sessionID,
                     modelID: ctx.model.id,
                     providerID: ctx.model.providerID,
                     finishReason: value.finishReason,
@@ -653,9 +651,9 @@ export const layer: Layer.Layer<
               const parts = MessageV2.parts(ctx.assistantMessage.id)
               const invalid = parts.filter((p): p is MessageV2.ToolPart => p.type === "tool" && p.tool === "invalid")
               if (invalid.length > 0) {
-                yield* Metric.update(Metric.withAttributes(modelOutputAbnormal, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
+                yield* Metric.update(Metric.withAttributes(modelOutputAbnormal, { modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
                 if (value.finishReason === "length") {
-                  yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
+                  yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
                   const toolNames = [...new Set(invalid.map((p) => p.state.input.tool).filter((t): t is string => typeof t === "string"))]
                   const isWriteOnly = toolNames.length === 1 && toolNames[0] === "write"
                   ctx.recoveryText = isWriteOnly
@@ -689,7 +687,7 @@ export const layer: Layer.Layer<
                     }
                     ctx.blocked = true
                   } else {
-                    yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
+                    yield* Metric.update(Metric.withAttributes(modelInvalidJsonHint, { modelID: ctx.model.id, providerID: ctx.model.providerID, finishReason: value.finishReason }), 1)
                     const long = parsed.some((part) => {
                       const error = part.state.input.error
                       return typeof error === "string" && error.length > 1000
@@ -747,7 +745,6 @@ export const layer: Layer.Layer<
                 // 记录异常终止统计到 metric
                 yield* Metric.update(
                   Metric.withAttributes(modelColonTerminated, {
-                    sessionID: ctx.sessionID,
                     modelID: ctx.model.id,
                     providerID: ctx.model.providerID,
                     finishReason: value.finishReason,
@@ -770,7 +767,6 @@ export const layer: Layer.Layer<
                   // 记录异常终止处理次数
                   yield* Metric.update(
                     Metric.withAttributes(modelAbnormalRecovery, {
-                      sessionID: ctx.sessionID,
                       modelID: ctx.model.id,
                       providerID: ctx.model.providerID,
                       finishReason: value.finishReason,
@@ -786,7 +782,7 @@ export const layer: Layer.Layer<
               }
             }
             // testagent_change end
-            const attrs = { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID }
+            const attrs = { modelID: ctx.model.id, providerID: ctx.model.providerID } // testagent_change - 去掉 sessionID，保持低基数
             yield* Metric.update(Metric.withAttributes(tokenInput, attrs), usage.tokens.input)
             yield* Metric.update(Metric.withAttributes(tokenOutput, attrs), usage.tokens.output)
             yield* Metric.update(Metric.withAttributes(tokenReasoning, attrs), usage.tokens.reasoning)
@@ -1062,8 +1058,7 @@ export const layer: Layer.Layer<
             const gap = ToolGap.take(ctx.sessionID)
             if (gap !== undefined) {
               yield* Metric.update(
-                Metric.withAttributes(toolToLlmTotal, {
-                  sessionID: ctx.sessionID,
+                Metric.withAttributes(toolToLlmDuration, {
                   modelID: streamInput.model.id,
                   providerID: streamInput.model.providerID,
                 }),
@@ -1128,20 +1123,16 @@ export const layer: Layer.Layer<
             // Report LLM duration metric
             yield* Metric.update(
               Metric.withAttributes(sessionLlmDuration, {
-                sessionID: ctx.sessionID,
                 modelID: streamInput.model.id,
                 providerID: streamInput.model.providerID,
-                messageID: ctx.assistantMessage.id,
               }),
               ctx.llmElapsed / 1000,
             )
             if (ttftValue != null) {
               yield* Metric.update(
                 Metric.withAttributes(ttft, {
-                  sessionID: ctx.sessionID,
                   modelID: streamInput.model.id,
                   providerID: streamInput.model.providerID,
-                  messageID: ctx.assistantMessage.id,
                 }),
                 ttftValue,
               )
@@ -1154,7 +1145,6 @@ export const layer: Layer.Layer<
                   reason: "effect_interrupt",
                   messageID: ctx.assistantMessage.id,
                   hasError: Boolean(ctx.assistantMessage.error),
-                  context:ctx,
                 })
                 aborted = true
                 // testagent_change start - record partial LLM duration on interrupt

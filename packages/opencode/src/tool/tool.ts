@@ -93,6 +93,7 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
       toolInfo.execute = (args, ctx) => {
         const attrs = {
           "tool.name": id,
+          // testagent_change - trace span 保留 session/message 便于链路定位（非指标维度）
           "session.id": ctx.sessionID,
           "message.id": ctx.messageID,
           ...(ctx.callID ? { "tool.call_id": ctx.callID } : {}),
@@ -108,12 +109,7 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
                   ),
             ),
             Effect.tapError(() =>
-              Metric.update(
-                Metric.withAttributes(failInvalidArgs, {
-                  session_id: ctx.sessionID,
-                }),
-                1,
-              ),
+              Metric.update(failInvalidArgs, 1),
             ), // testagent_change
           )
           const result = yield* execute(decoded as Schema.Schema.Type<Parameters>, ctx)
