@@ -55,6 +55,19 @@ export function clear(sessionID: string): void {
   if (policies.delete(sessionID)) log.info("question policy cleared", { sessionID })
 }
 
+/**
+ * 子会话继承父会话的应答策略（非消费式复制：父条目保留，继续服务父会话后续步）。
+ * 无策略时 no-op，返回 false；有策略时复制（共享引用——条目内容在阶段内不变，
+ * 读方无人改写条目对象，共享无副作用）。
+ */
+export function inherit(parentID: string, childID: string): boolean {
+  const policy = policies.get(parentID)
+  if (!policy) return false
+  policies.set(childID, policy)
+  log.info("question policy inherited", { parentID, childID, entries: policy.entries?.length ?? 0 })
+  return true
+}
+
 /** 清空全部（进程退出钩子等场景使用） */
 export function reset(): void {
   policies.clear()

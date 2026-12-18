@@ -1,15 +1,18 @@
-import { describe, expect, test } from "bun:test"
+import { describe, expect, test, beforeEach } from "bun:test"
 import { resolveTaskOverride, type TaskOverrideEntry } from "@/tool/task"
 import { isUnattendedOverrideEntry } from "@/session/prompt"
 import { Permission } from "@/permission"
+import { QuestionPolicy, type AnswerPolicy } from "@/testagent/question-policy"
 
 /**
- * 无人值守权限缺口修复守护测试（设计文档 2026-12-14 §五）
+ * 无人值守权限/应答缺口修复守护测试（设计文档 2026-12-14 §五 + 2026-12-16 FQ1）
  *
  * 跨仓契约：testflow 侧 UNATTENDED_ALL_ALLOW_RULES（packages/testflow/src/lib/agent-override.ts）
- * 与其守护测试（test/core/cli/run/unattended.test.ts）互为镜像。本测试锁三件事：
+ * 与其守护测试（test/core/cli/run/unattended.test.ts）互为镜像。本测试锁四件事：
  * - F2 resolveTaskOverride：extra 优先 / 父条目 permission-only 回退 / 无源不动；
  * - F3 isUnattendedOverrideEntry：通配条目识别 / 用户配置不误判 / 降级条目仍识别；
+ * - FQ1 QuestionPolicy.inherit：父有策略→复制且父条目保留（非消费）/ 父无策略→no-op /
+ *   空 entries 也继承（空候选集走"未命中"分支，比挂起是期望语义）；
  * - 删除词表契约：本文件镜像表与 testflow 权威表一一对应（kilo 侧 evaluate.ts
  *   deleteCommandPrefixes 增删关键词时，两侧守护测试须同步——镜像在此，权威在 testflow）。
  */
@@ -78,6 +81,30 @@ describe("F3 isUnattendedOverrideEntry（消费降级判定）", () => {
 
   test("边界情形：用户配置字面通配 allow 被识别（设计 §四 已接受并标注）", () => {
     expect(isUnattendedOverrideEntry({ permission: [{ action: "allow", permission: "*", pattern: "*" }] })).toBe(true)
+  })
+})
+
+describe("FQ1 QuestionPolicy.inherit（子会话策略继承，2026-12-16 设计 §四）", () => {
+  beforeEach(() => QuestionPolicy.reset())
+
+  test("父有策略 → 复制到子会话且父条目保留（非消费式）", () => {
+    const policy: AnswerPolicy = { entries: [{ id: "e1", answer: "用例命名用 snake_case" }] }
+    QuestionPolicy.set("parent", policy)
+    expect(QuestionPolicy.inherit("parent", "child")).toBe(true)
+    expect(QuestionPolicy.get("child")).toBe(policy)
+    // 非消费：父条目仍存活，继续服务父会话后续步（汇总/补齐轮）
+    expect(QuestionPolicy.get("parent")).toBe(policy)
+  })
+
+  test("父无策略（有值守 / 未下发）→ no-op 返回 false，子会话不受影响", () => {
+    expect(QuestionPolicy.inherit("absent", "child")).toBe(false)
+    expect(QuestionPolicy.get("child")).toBeUndefined()
+  })
+
+  test("空 entries 也继承（空候选集走'未命中'分支不挂起，子会话不比父会话更差）", () => {
+    QuestionPolicy.set("parent", { entries: [] })
+    expect(QuestionPolicy.inherit("parent", "child")).toBe(true)
+    expect(QuestionPolicy.get("child")?.entries).toEqual([])
   })
 })
 

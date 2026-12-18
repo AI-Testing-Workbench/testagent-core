@@ -9,6 +9,7 @@ import { IdleReason } from "@/session/status"
 import { Config } from "@/config/config"
 import { Permission } from "@/permission"
 import { consumeStopped } from "@/testagent/cancel" // testagent_change - 用户手动停止 subagent 时回传明确结果
+import { QuestionPolicy } from "@/testagent/question-policy" // testagent_change - 子会话继承无人值守 question 应答策略
 import { Effect, Exit, Metric, Schema } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { taskCall, taskUnknownAgentType } from "@opencode-ai/core/effect/observability" // testagent_change
@@ -198,6 +199,15 @@ export const TaskTool = Tool.define(
           steps: override.steps,
         })
       }
+      // testagent_change end
+
+      // testagent_change start - 子会话继承 question 应答策略：父会话（无人值守阶段主会话）已下发
+      // 策略时，子会话同样用自动应答版 question 工具，否则无人值守下子代理调 question 挂起等人。
+      // 非消费式复制（父条目要继续服务父会话后续步）；空条目也继承——空候选集走"未命中"
+      // 分支不挂起，子会话不会比父会话更差。父会话无策略（有值守）时 no-op。
+      // 子会话条目不做结束清理：子会话可能被 task_id resume 复用（应继续自动应答），
+      // 且 testflow 不掌握全部子会话 ID，残留仅为服务端内存数据（无功能影响）。
+      QuestionPolicy.inherit(ctx.sessionID, nextSession.id)
       // testagent_change end
 
       const msg = yield* Effect.sync(() => MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }))
