@@ -2,8 +2,15 @@
 // Stores the current user info set by the VS Code extension via HTTP or env vars.
 import * as Log from "@opencode-ai/core/util/log"
 import * as Observability from "@opencode-ai/core/effect/observability"
+import { existsSync } from "fs" // testagent_change
 
 const log = Log.create({ service: "testagent.user" })
+
+// testagent_change start - detect cloud mode for user identity protection
+function isCloudMode() {
+  return process.env["TESTAGENT_CLOUD_MODE"] === "1" || existsSync("/etc/tscode-cloud-mode")
+}
+// testagent_change end
 
 interface UserInfo {
   userId?: string
@@ -109,6 +116,13 @@ export const User = {
     return result
   },
   set(info: UserInfo) {
+    // testagent_change start - preserve the existing cloud user identity
+    const currentUserId = isCloudMode() && info.userId ? User.get().userId : undefined
+    if (currentUserId && currentUserId !== info.userId) {
+      log.warn("ignoring user that differs from current cloud user", { currentUserId, userId: info.userId })
+      return
+    }
+    // testagent_change end
     log.debug("set", { user: info })
     override = info
     Observability.setUser(info.userId ?? "", info.userName ?? "", info.pathName)
