@@ -18,8 +18,27 @@ import { Effect, Schema } from "effect"
 
 import * as Tool from "./tool"
 import { Question } from "../question"
-import { QuestionPolicy } from "../testagent/question-policy"
-import { selectAnswer, type QuestionDecision } from "../testagent/question-answerer"
+import { QuestionPolicy, type AnswerPolicy } from "../testagent/question-policy"
+import { selectAnswer, type AnswerModel, type QuestionDecision } from "../testagent/question-answerer"
+import type { ModelID, ProviderID } from "@/provider/schema"
+
+/**
+ * 判定用模型的优先级：策略显式 answerModel > 本会话当前模型（ctx.extra.model）>
+ * 服务端 defaultModel（judgeOnce 内部兜底）。
+ *
+ * 缺省用会话模型而非全局默认，是为了让判定与主会话用同一个模型——误选依据
+ * 看起来有据可依，判定质量跟着主会话走，行为可预期。
+ */
+export function resolveJudgementModel(
+  policy: AnswerPolicy | undefined,
+  sessionModel: { providerID?: ProviderID; id?: ModelID } | undefined,
+): AnswerModel | undefined {
+  if (policy?.answerModel) return policy.answerModel
+  if (sessionModel?.providerID && sessionModel.id) {
+    return { providerID: sessionModel.providerID, modelID: sessionModel.id }
+  }
+  return undefined
+}
 
 const DESCRIPTION = `向流程提问并取得答案。
 
@@ -87,7 +106,7 @@ export const QuestionUnattendedTool = Tool.define(
             selectAnswer({
               candidates: entries,
               questions,
-              model: policy?.answerModel,
+              model: resolveJudgementModel(policy, ctx.extra?.model as { providerID?: ProviderID; id?: ModelID } | undefined),
             }),
           )
 
