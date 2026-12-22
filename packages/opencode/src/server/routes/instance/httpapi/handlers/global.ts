@@ -31,6 +31,30 @@ function parseBody(body: string) {
   }
 }
 
+// testagent_change start - cap oversized part bodies in the SSE stream. The
+// periodic mid-stream snapshot of a multi-hundred-MB part would otherwise be
+// serialized and parsed whole by every HTTP client, stalling the extension
+// host. Matches the messages API cap in the session handler.
+const DISPLAY_TEXT_CAP = 512 * 1024
+const DISPLAY_TEXT_MARK = "…[内容过长，仅显示末尾 512KB，完整内容已保存]\n"
+function capEvent(event: GlobalBusEvent): GlobalBusEvent {
+  const properties = event.payload?.properties
+  const part = properties?.part
+  if (!part || (part.type !== "text" && part.type !== "reasoning")) return event
+  if (typeof part.text !== "string" || part.text.length <= DISPLAY_TEXT_CAP) return event
+  return {
+    ...event,
+    payload: {
+      ...event.payload,
+      properties: {
+        ...properties,
+        part: { ...part, text: DISPLAY_TEXT_MARK + part.text.slice(-(DISPLAY_TEXT_CAP - DISPLAY_TEXT_MARK.length)) },
+      },
+    },
+  }
+}
+// testagent_change end
+
 function* eventResponse() {
   const request = yield* HttpServerRequest.HttpServerRequest
   yield* Effect.logInfo("global event connected", {
@@ -52,6 +76,7 @@ function* eventResponse() {
   return HttpServerResponse.stream(
     Stream.make({ payload: { id: Bus.createID(), type: "server.connected", properties: {} } }).pipe(
       Stream.concat(events.pipe(Stream.merge(heartbeat, { haltStrategy: "left" }))),
+      Stream.map(capEvent), // testagent_change - cap oversized part snapshots
       Stream.map(eventData),
       Stream.pipeThroughChannel(Sse.encode()),
       Stream.encodeText,
