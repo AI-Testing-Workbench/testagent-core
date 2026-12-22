@@ -83,7 +83,7 @@ await Bun.build({
   define: {
     OPENCODE_MIGRATIONS: JSON.stringify(migrations),
     OPENCODE_CHANNEL: `'${Script.channel}'`,
-    TESTAGENT_VERSION: '1.3.0', // testagent_change - match value from build.ts
+    TESTAGENT_VERSION: JSON.stringify("1.3.0"), // testagent_change - match value from build.ts
   },
   files: {
     "opencode-web-ui.gen.ts": embeddedFileMap, // testagent_change - embed web UI map for node

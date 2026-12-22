@@ -5,6 +5,7 @@ import fs from "fs"
 import path from "path"
 import { fileURLToPath } from "url"
 import { createSolidTransformPlugin } from "@opentui/solid/bun-plugin"
+import { diff } from "./diff-build" // testagent_change
 
 const __filename = fileURLToPath(import.meta.url)
 const __dirname = path.dirname(__filename)
@@ -231,7 +232,7 @@ for (const item of targets) {
   await Bun.build({
     conditions: ["browser"],
     tsconfig: "./tsconfig.json",
-    plugins: [plugin],
+    plugins: process.platform === "win32" && Bun.version === "1.4.5" ? [diff, plugin] : [plugin], // testagent_change
     external: ["node-gyp"], // testagent_change - langfuse is now bundled
     compile: {
       autoloadBunfig: false,
@@ -248,13 +249,13 @@ for (const item of targets) {
     },
     entrypoints: ["./src/index.ts", parserWorker, workerPath, ...(embeddedFileMap ? ["opencode-web-ui.gen.ts"] : [])],
     define: {
-      OPENCODE_VERSION: '1.3.0', // testagent_change - use fixed version
+      OPENCODE_VERSION: JSON.stringify("1.3.0"), // testagent_change - use fixed version
       OPENCODE_MIGRATIONS: JSON.stringify(migrations),
       OTUI_TREE_SITTER_WORKER_PATH: bunfsRoot + workerRelativePath,
       OPENCODE_WORKER_PATH: workerPath,
       OPENCODE_CHANNEL: `'${Script.channel}'`,
       OPENCODE_LIBC: item.os === "linux" ? `'${item.abi ?? "glibc"}'` : "",
-      TESTAGENT_VERSION:'1.3.0', // testagent_change - use fixed version
+      TESTAGENT_VERSION: JSON.stringify("1.3.0"), // testagent_change - use fixed version
     },
   })
 

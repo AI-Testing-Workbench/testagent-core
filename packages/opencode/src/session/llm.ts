@@ -26,6 +26,10 @@ import { EffectBridge } from "@/effect/bridge"
 // testagent_change start - YOLO 模式状态
 import { Yolo } from "@/testagent/yolo"
 // testagent_change end
+// testagent_change start - loop replay mock model
+import { ReplayScript } from "@/testagent/replay-script"
+import { ReplayModel } from "@/testagent/replay-model"
+// testagent_change end
 import * as Option from "effect/Option"
 import * as OtelTracer from "@effect/opentelemetry/Tracer"
 
@@ -91,15 +95,19 @@ const live: Layer.Layer<
         providerID: input.model.providerID,
       })
 
+      // testagent_change start - recorded output must not initialize or authenticate a real model SDK.
+      const step = ReplayScript.pull(input.sessionID, { small: input.small === true, agent: input.agent.name })
+      const replayed = step ?? (ReplayScript.live(input.sessionID) ? { tools: [], reason: "stop" } : undefined)
       const [language, cfg, item, info] = yield* Effect.all(
         [
-          provider.getLanguage(input.model),
+          replayed ? Effect.succeed(ReplayModel.create(replayed)) : provider.getLanguage(input.model),
           config.get(),
-          provider.getProvider(input.model.providerID),
-          auth.get(input.model.providerID),
+          replayed ? Effect.succeed(ReplayModel.provider(input.model)) : provider.getProvider(input.model.providerID),
+          replayed ? Effect.succeed(undefined) : auth.get(input.model.providerID),
         ],
         { concurrency: "unbounded" },
       )
+      // testagent_change end
 
       // TODO: move this to a proper hook
       const isOpenaiOauth = item.id === "openai" && info?.type === "oauth"

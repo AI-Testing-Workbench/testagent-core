@@ -7,6 +7,7 @@ import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
 import { InstanceState } from "@/effect/instance-state"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
 import { Hash } from "@opencode-ai/core/util/hash"
+import { isCloudMode } from "@opencode-ai/core/util/testagent-cloud" // testagent_change
 import { Config } from "@/config/config"
 import { Global } from "@opencode-ai/core/global"
 import * as Log from "@opencode-ai/core/util/log"
@@ -69,6 +70,7 @@ export interface Interface {
   readonly patch: (hash: string) => Effect.Effect<Patch>
   readonly restore: (snapshot: string) => Effect.Effect<void>
   readonly revert: (patches: Patch[]) => Effect.Effect<void>
+  readonly materialize: (snapshot: string, target: string) => Effect.Effect<void> // testagent_change
   readonly diff: (hash: string) => Effect.Effect<string>
   readonly diffFull: (from: string, to: string) => Effect.Effect<FileDiff[]>
 }
@@ -308,12 +310,20 @@ export const layer: Layer.Layer<
             Effect.gen(function* () {
               if (!(yield* enabled())) return
               if (!(yield* exists(state.gitdir))) return
+              // testagent_change start - retain snapshots in cloud sandboxes.
+              if (isCloudMode()) {
+                yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"])
+                return
+              }
+              const auto = yield* git(["--git-dir", state.gitdir, "config", "--local", "--get", "gc.auto"])
+              if (auto.code === 0 && auto.text.trim() === "0") {
+                const reset = yield* git(["--git-dir", state.gitdir, "config", "--local", "--unset-all", "gc.auto"])
+                if (reset.code !== 0) log.warn("failed to restore snapshot auto gc", { stderr: reset.stderr })
+              }
+              // testagent_change end
               const result = yield* git(args(["gc", `--prune=${prune}`]), { cwd: state.directory })
               if (result.code !== 0) {
-                log.warn("cleanup failed", {
-                  exitCode: result.code,
-                  stderr: result.stderr,
-                })
+                log.warn("cleanup failed", { exitCode: result.code, stderr: result.stderr })
                 return
               }
               log.info("cleanup", { prune })
@@ -336,6 +346,10 @@ export const layer: Layer.Layer<
                 yield* git(["--git-dir", state.gitdir, "config", "core.symlinks", "true"])
                 yield* git(["--git-dir", state.gitdir, "config", "core.fsmonitor", "false"])
                 log.info("initialized")
+              }
+              // testagent_change - prevent auto gc in cloud sandboxes.
+              if (isCloudMode()) {
+                yield* git(["--git-dir", state.gitdir, "config", "gc.auto", "0"])
               }
               // testagent_change start - add 失败时不要 write-tree。
               // 之前无论如何都会 write-tree，而 git add 失败后索引停留在旧状态，
@@ -410,6 +424,98 @@ export const layer: Layer.Layer<
                 exitCode: result.code,
                 stderr: result.stderr,
               })
+            }),
+          )
+        })
+
+        // testagent_change start
+        const kind = Effect.fnUntraced(function* (gitdir: string, snapshot: string) {
+          const result = yield* git(["--git-dir", gitdir, "cat-file", "-t", snapshot])
+          return result.text.trim()
+        })
+
+        const peers = Effect.fnUntraced(function* (gitdir: string) {
+          const root = path.dirname(gitdir)
+          const entries = yield* fs.readDirectoryEntries(root).pipe(Effect.catch(() => Effect.succeed([])))
+          return entries.flatMap((entry) => {
+            if (entry.type !== "directory") return []
+            const next = path.join(root, entry.name)
+            if (next === gitdir) return []
+            return [next]
+          })
+        })
+
+        const locate = Effect.fnUntraced(function* (snapshot: string) {
+          const got = yield* kind(state.gitdir, snapshot)
+          if (got === "tree") return state.gitdir
+          for (const candidate of yield* peers(state.gitdir)) {
+            const hit = yield* kind(candidate, snapshot)
+            if (hit !== "tree") continue
+            log.warn("snapshot found in sibling gitdir", { snapshot, gitdir: candidate, expected: state.gitdir })
+            return candidate
+          }
+          throw new Error(`Snapshot ${snapshot} is not a tree in ${state.gitdir} (type=${got || "missing"})`)
+        })
+        // testagent_change end
+
+        const materialize = Effect.fnUntraced(function* (snapshot: string, target: string) {
+          return yield* locked(
+            Effect.gen(function* () {
+              log.info("materialize", { commit: snapshot, target })
+              const gitdir = yield* locate(snapshot)
+              yield* fs.ensureDir(state.gitdir).pipe(Effect.orDie)
+              const index = path.join(state.gitdir, "materialize.index")
+              const overlay = path.join(state.gitdir, "materialize.objects")
+              yield* remove(index)
+              yield* remove(`${index}.lock`)
+              yield* fs.ensureDir(path.join(overlay, "info")).pipe(Effect.orDie)
+              yield* fs.ensureDir(path.join(overlay, "pack")).pipe(Effect.orDie)
+              const dirs = [...(yield* peers(gitdir)), gitdir]
+              const alts = dirs.map((dir) => path.join(dir, "objects").replaceAll("\\", "/")).join("\n") + "\n"
+              yield* fs.writeFileString(path.join(overlay, "info", "alternates"), alts).pipe(Effect.orDie)
+              const env = {
+                GIT_DIR: gitdir,
+                GIT_OBJECT_DIRECTORY: overlay,
+                GIT_WORK_TREE: target,
+                GIT_INDEX_FILE: index,
+                GIT_OPTIONAL_LOCKS: "0",
+              }
+              log.info("materialize gitdir", { snapshot, target, gitdir, peers: dirs.length - 1 })
+              const fail = (stderr: string, code: unknown) => {
+                const text = stderr.trim() || String(code)
+                log.error("failed to materialize snapshot", {
+                  snapshot,
+                  target,
+                  gitdir,
+                  exitCode: code,
+                  stderr: text,
+                })
+                const packed = text.match(/packed object ([0-9a-f]{40})/i)?.[1]
+                if (packed) {
+                  throw new Error(`Snapshot pack corrupt (${packed.slice(0, 12)}). ${text}`)
+                }
+                throw new Error(`Failed to materialize snapshot ${snapshot} from ${gitdir}: ${text}`)
+              }
+              return yield* Effect.gen(function* () {
+                const result = yield* git(
+                  [...core, "read-tree", snapshot],
+                  { cwd: gitdir, env },
+                )
+                if (result.code !== 0) return fail(result.stderr, result.code)
+                const checkout = yield* git(
+                  [...core, "checkout-index", "-a", "-f"],
+                  { cwd: gitdir, env },
+                )
+                if (checkout.code === 0) return
+                return fail(checkout.stderr, checkout.code)
+              }).pipe(
+                Effect.ensuring(
+                  remove(index).pipe(
+                    Effect.andThen(remove(`${index}.lock`)),
+                    Effect.andThen(remove(path.join(overlay, "info", "alternates"))),
+                  ),
+                ),
+              )
             }),
           )
         })
@@ -780,7 +886,7 @@ export const layer: Layer.Layer<
           return { enabled: yield* enabled(), vcs: state.vcs as string }
         })
 
-        return { cleanup, track, patch, restore, revert, diff, diffFull, status }
+        return { cleanup, track, patch, restore, revert, materialize, diff, diffFull, status }
       }),
     )
 
@@ -806,6 +912,9 @@ export const layer: Layer.Layer<
       }),
       revert: Effect.fn("Snapshot.revert")(function* (patches: Patch[]) {
         return yield* InstanceState.useEffect(state, (s) => s.revert(patches))
+      }),
+      materialize: Effect.fn("Snapshot.materialize")(function* (snapshot: string, target: string) {
+        return yield* InstanceState.useEffect(state, (s) => s.materialize(snapshot, target))
       }),
       diff: Effect.fn("Snapshot.diff")(function* (hash: string) {
         return yield* InstanceState.useEffect(state, (s) => s.diff(hash))

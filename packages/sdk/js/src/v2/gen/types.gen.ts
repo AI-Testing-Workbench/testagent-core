@@ -1325,6 +1325,7 @@ export type Config = {
     continue_loop_on_deny?: boolean
     mcp_timeout?: number
     agent_manager?: boolean
+    replay?: boolean
   }
 }
 

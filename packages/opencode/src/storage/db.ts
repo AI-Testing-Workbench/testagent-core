@@ -118,6 +118,11 @@ export const Client = lazy(() => {
     applyMigrations(db, entries)
   }
 
+  // testagent_change start - checkpoint after migrations so a copied database always has a
+  // valid, non-empty main file and does not depend on WAL replay for the schema.
+  db.run("PRAGMA wal_checkpoint(PASSIVE)")
+  // testagent_change end
+
   return db
 })
 
