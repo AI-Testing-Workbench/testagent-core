@@ -1,5 +1,6 @@
 import path from "path"
 import os from "os"
+import { resolveTraceId } from "@/plugin/langfuse/langfuse"
 import * as EffectZod from "@/util/effect-zod"
 import { SessionID, MessageID, PartID } from "./schema"
 import { MessageV2 } from "./message-v2"
@@ -26,7 +27,7 @@ import { ToolRegistry } from "@/tool/registry"
 import { MCP } from "../mcp"
 import { LSP } from "@/lsp/lsp"
 import { Flag } from "@opencode-ai/core/flag/flag"
-import { userPrompt, modelDuplicateOutput } from "@opencode-ai/core/effect/observability" // testagent_change
+import { userPrompt, modelDuplicateOutputConsecutive, modelDuplicateOutputInterval } from "@opencode-ai/core/effect/observability" // testagent_change
 import { ulid } from "ulid"
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process"
 import { CrossSpawnSpawner } from "@opencode-ai/core/cross-spawn-spawner"
@@ -43,6 +44,7 @@ import { Permission } from "@/permission"
 // testagent_change start - YOLO 模式
 import { Yolo } from "@/testagent/yolo"
 import { YoloPrompt } from "@/testagent/yolo-prompt"
+import { QuestionPolicy } from "@/testagent/question-policy" // testagent_change - 无人值守问答策略
 import { Duration } from "effect"
 import { ReplayScript } from "@/testagent/replay-script"
 import { ReplayModel } from "@/testagent/replay-model" // testagent_change
@@ -56,10 +58,11 @@ const RESUME_WAIT = 2_000
 // testagent_change start
 import { Sheet } from "@/testagent/sheet"
 import { Doc } from "@/testagent/doc"
+import * as ToolGap from "@/testagent/tool-gap" // testagent_change - 工具完成→下一轮 LLM 请求间隙
+import { PermissionWait } from "@/testagent/permission-wait" // testagent_change - 权限等待落盘
 // testagent_change end
 import { SessionStatus, type IdleReason } from "./status"
 import { LLM } from "./llm"
-import { thinkingEnabledStore } from "./llm" // testagent_change
 import { Shell } from "@/shell/shell"
 import { ShellID } from "@/tool/shell/id"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
@@ -422,6 +425,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         sessionID: input.session.id,
         abort: options.abortSignal!,
         messageID: input.processor.message.id,
+        userMessageID: resolveTraceId(input.session.id),
         callID: options.toolCallId,
         extra: { model: input.model, bypassAgentCheck: input.bypassAgentCheck, promptOps },
         agent: input.agent.name,
@@ -446,15 +450,22 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               ...req,
               sessionID: input.session.id,
               tool: { messageID: input.processor.message.id, callID: options.toolCallId },
+              userMessageID: resolveTraceId(input.session.id),
               ruleset: Permission.merge(input.agent.permission, input.session.permission ?? []),
             })
-            .pipe(Effect.orDie),
+            .pipe(
+              Effect.ensuring(PermissionWait.record(sessions.updateMessage, input.processor.message)),
+              Effect.orDie,
+            ),
       })
 
       for (const item of yield* registry.tools({
         modelID: ModelID.make(input.model.api.id),
         providerID: input.model.providerID,
         agent: input.agent,
+        // testagent_change start - 该会话有应答策略时，question 工具换成自动应答版
+        unattended: QuestionPolicy.get(input.session.id) !== undefined,
+        // testagent_change end
       })) {
         const schema = ProviderTransform.schema(input.model, EffectZod.toJsonSchema(item.parameters))
         tools[item.id] = tool({
@@ -698,9 +709,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               .ask({
                 ...req,
                 sessionID,
+                userMessageID: resolveTraceId(sessionID),
                 ruleset: Permission.merge(taskAgent.permission, session.permission ?? []),
               })
-              .pipe(Effect.orDie),
+              .pipe(
+                Effect.ensuring(PermissionWait.record(sessions.updateMessage, assistantMessage)),
+                Effect.orDie,
+              ),
         })
         .pipe(
           Effect.catchCause((cause) => {
@@ -1462,9 +1477,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           text: (input.parts ?? []).map((p) => (p.type === "text" ? p.text.slice(0, 80) : `[${p.type}]`)),
         })
         // testagent_change end
-        if (input.thinkingEnabled !== undefined) {
-          thinkingEnabledStore.set(input.sessionID, input.thinkingEnabled)
-        }
         const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
         yield* revert.cleanup(session)
         const message = yield* createUserMessage(input)
@@ -1503,6 +1515,21 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         let guard = 0
         // testagent_change - YOLO 错误自动续跑计数（有上限：RESUME_MAX）
         let resume = 0
+        // testagent_change start - 本轮 runLoop 的重复输出窗口；注入后续跑提示后清空，避免立刻再触发
+        const dup = { seen: "", stamps: [] as string[] }
+        const stamp = (msg: MessageV2.WithParts): string => {
+          const text = msg.parts
+            .filter((p): p is MessageV2.TextPart => p.type === "text")
+            .map((p) => p.text.trim())
+            .join("\n")
+          const tools = msg.parts
+            .filter((p): p is MessageV2.ToolPart => p.type === "tool")
+            .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
+            .join("|")
+          if (!text && !tools) return ""
+          return `text:[${text}]||tools:[${tools}]`
+        }
+        // testagent_change end
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
 
         // testagent_change start - 估算下一次请求将发送的完整上下文（system + messages + tools）
@@ -1539,6 +1566,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         })
         // testagent_change end
 
+        // testagent_change - 新一轮 turn 开始，清掉上个 turn 可能残留的间隙标记，避免把用户空闲时间算进来
+        ToolGap.reset(sessionID)
         while (true) {
           yield* status.set(sessionID, { type: "busy" })
           yield* slog.info("loop", { step })
@@ -1569,60 +1598,75 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             (msg) => msg.info.role === "assistant" && msg.info.id === lastAssistant?.id,
           )
           
-          // testagent_change start - 检测模型连续 3 次返回相同内容（跨多个 assistant 消息）
-          // 更严谨的检测：比较完整内容指纹（文本 + 工具调用），而不仅仅是工具
-          if (step >= 3) {
-            // 生成消息内容指纹：包含所有文本和工具调用信息
-            const getMessageFingerprint = (msg: MessageV2.WithParts): string => {
-              const textParts = msg.parts
-                .filter((p): p is MessageV2.TextPart => p.type === "text")
-                .map((p) => p.text.trim())
-                .join("\n")
-              
-              const toolParts = msg.parts
-                .filter((p): p is MessageV2.ToolPart => p.type === "tool")
-                .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
-                .join("|")
-              
-              return `text:[${textParts}]||tools:[${toolParts}]`
+          // testagent_change start - 检测模型重复输出（仅统计本轮 runLoop 产出）
+          // 连续：AAA；间隔：ABABAB（A 相同且 B 相同，A≠B）；A_A_A / ABCABA 不命中
+          if (lastAssistantMsg && !lastAssistantMsg.info.summary && lastAssistantMsg.info.id !== dup.seen && step > 0) {
+            dup.seen = lastAssistantMsg.info.id
+            const next = stamp(lastAssistantMsg)
+            if (next) dup.stamps = [...dup.stamps, next].slice(-6)
+          }
+          const current = dup.stamps.at(-1) ?? ""
+          const recent3 = dup.stamps.slice(-3)
+          const recent6 = dup.stamps.slice(-6)
+          const consecutive = !!current && recent3.length === 3 && recent3.every((item) => item === current)
+          const a = recent6[0] ?? ""
+          const b = recent6[1] ?? ""
+          const spaced =
+            !!a &&
+            !!b &&
+            a !== b &&
+            recent6.length === 6 &&
+            recent6[0] === a &&
+            recent6[2] === a &&
+            recent6[4] === a &&
+            recent6[1] === b &&
+            recent6[3] === b &&
+            recent6[5] === b
+          const kind = consecutive ? "consecutive" : spaced ? "interval" : ""
+          if (kind && lastAssistantMsg) {
+            yield* Metric.update(
+              Metric.withAttributes(kind === "consecutive" ? modelDuplicateOutputConsecutive : modelDuplicateOutputInterval, {
+                sessionID,
+              }),
+              1,
+            )
+
+            yield* slog.warn(
+              kind === "consecutive"
+                ? "检测到模型连续 3 次返回相同内容，注入续跑提示"
+                : "检测到模型间隔重复出现 ABABAB 模式，注入续跑提示",
+              {
+                step,
+                kind,
+                fingerprint: current.substring(0, 200),
+                assistantId: lastAssistantMsg.info.id,
+              },
+            )
+
+            dup.stamps = []
+            const notice: MessageV2.User = {
+              id: MessageID.ascending(),
+              sessionID,
+              role: "user",
+              parentID: lastAssistantMsg.info.id,
+              time: { created: Date.now() },
+              agent: lastUser.agent,
+              model: lastUser.model,
             }
-            
-            // 获取最近 3 个 assistant 消息的指纹
-            const assistantMsgs = msgs.filter((m) => m.info.role === "assistant")
-            const recentAssistants = assistantMsgs.slice(-3)
-            
-            if (recentAssistants.length === 3) {
-              const fingerprints = recentAssistants.map(getMessageFingerprint)
-              const [first, second, third] = fingerprints
-              
-              // 检查三个指纹是否完全相同
-              if (first === second && second === third && first.length > 0) {
-                // 记录模型重复输出到 metric
-                yield* Metric.update(Metric.withAttributes(modelDuplicateOutput, { 
-                  sessionID, 
-                }), 1)
-                
-                yield* slog.warn("检测到模型连续 3 次返回相同内容，防止死循环自动停止", {
-                  step,
-                  fingerprint: first.substring(0, 200),
-                  assistantIds: recentAssistants.map((m) => m.info.id),
-                })
-                
-                // 在最后一个 assistant message 上设置 error
-                const duplicateMsg = recentAssistants[2] // 第三个（最新的）
-                const error = new NamedError.Unknown({
-                  message: "检测到模型连续 3 次返回完全相同的内容，为防止死循环已自动停止。建议：更换模型进行重试。",
-                })
-                const errorObj = error.toObject()
-                // 更新消息，将 error 设置上去
-                yield* sessions.updateMessage({
-                  ...duplicateMsg.info,
-                  error: errorObj,
-                }) 
-                // 抛出错误停止执行
-                throw error
-              }
-            }
+            yield* sessions.updateMessage(notice)
+            yield* sessions.updatePart({
+              id: PartID.ascending(),
+              messageID: notice.id,
+              sessionID,
+              type: "text",
+              synthetic: true,
+              text:
+                kind === "consecutive"
+                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。"
+                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。",
+              metadata: { kind: "recovery", label: "陷入循环" },
+            } satisfies MessageV2.TextPart)
+            continue
           }
           // testagent_change end
           
@@ -1909,6 +1953,44 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               }
             }
 
+            // testagent_change start - processor 返回 recovery 时注入用户消息续跑
+            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败
+            // 续跑文案由 processor 按场景写入 handle.recoveryText
+            if (result === "recovery") {
+              yield* slog.info("检测到需要续跑，自动注入 continuation 消息并继续", {
+                sessionID,
+                messageID: handle.message.id,
+              })
+
+              // 创建合成的用户消息
+              const recoveryUser: MessageV2.User = {
+                id: MessageID.ascending(),
+                role: "user",
+                parentID: handle.message.id,
+                sessionID,
+                agent: lastUser.agent,
+                time: { created: Date.now() },
+                model: lastUser.model,
+                path: { cwd: ctx.directory, root: ctx.worktree },
+              }
+              yield* sessions.updateMessage(recoveryUser)
+
+              // testagent_change - synthetic 不当作用户气泡；metadata.kind=recovery 走折叠条
+              yield* sessions.updatePart({
+                id: PartID.ascending(),
+                messageID: recoveryUser.id,
+                sessionID,
+                type: "text",
+                synthetic: true,
+                text: handle.recoveryText!,
+                metadata: { kind: "recovery", label: handle.recoveryLabel },
+              } satisfies MessageV2.TextPart)
+
+              // 继续循环
+              return "continue" as const
+            }
+            // testagent_change end
+
             // testagent_change start - YOLO 错误终止有界续跑：瞬态失败退避后注入提醒重跑，
             // 无人值守下 API 抖动不再让任务永久停住；连续计数、成功轮归零
             if (result === "stop") {
@@ -1964,7 +2046,10 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             resume = 0 // testagent_change - 本轮取得进展（非错误终止），重置连续错误预算
             return "continue" as const
           }).pipe(Effect.ensuring(instruction.clear(handle.message.id)))
-          if (outcome === "break") break
+          if (outcome === "break") {
+            ToolGap.reset(sessionID) // testagent_change - 本轮结束，丢弃未消费的间隙标记
+            break
+          }
           continue
         }
 
@@ -2084,9 +2169,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           input.sessionID,
           lastAssistant(input.sessionID),
           Effect.gen(function* () {
-            if (input.thinkingEnabled !== undefined) {
-              thinkingEnabledStore.set(input.sessionID, input.thinkingEnabled)
-            }
             yield* elog.info("resume", { sessionID: input.sessionID, messageID: input.messageID })
 
             // 找到要删除的 assistant 消息，取出它的 parentID（即对应的 user 消息 ID）
@@ -2183,9 +2265,6 @@ NOTE: At any point in time through this workflow you should feel free to ask the
     )
 
     const command = Effect.fn("SessionPrompt.command")(function* (input: CommandInput) {
-      if (input.thinkingEnabled !== undefined) {
-        thinkingEnabledStore.set(input.sessionID, input.thinkingEnabled)
-      }
       yield* elog.info("command", { sessionID: input.sessionID, command: input.command, agent: input.agent })
       const cmd = yield* commands.get(input.command)
       if (!cmd) {

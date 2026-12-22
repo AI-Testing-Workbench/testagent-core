@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test"
 import { APICallError } from "ai"
+import { Schema } from "effect"
 import { MessageV2 } from "../../src/session/message-v2"
 import { ProviderTransform } from "@/provider/transform"
 import type { Provider } from "@/provider/provider"
@@ -1545,5 +1546,19 @@ describe("session.message-v2.fromError", () => {
     const result = MessageV2.fromError(zlibError, { providerID, aborted: true })
 
     expect(result.name).toBe("MessageAbortedError")
+  })
+})
+
+describe("session.message-v2.assistant time.permissionWait", () => {
+  test("encode/decode round-trips permissionWait", () => {
+    const info = assistantInfo("m-asst", "m-user")
+    info.time.llm = 500
+    info.time.permissionWait = 8000
+    const encoded = Schema.encodeUnknownSync(MessageV2.Info)(info)
+    const decoded = Schema.decodeUnknownSync(MessageV2.Info)(encoded)
+    expect(decoded.role).toBe("assistant")
+    if (decoded.role !== "assistant") return
+    expect(decoded.time.llm).toBe(500)
+    expect(decoded.time.permissionWait).toBe(8000)
   })
 })

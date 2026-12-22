@@ -545,6 +545,8 @@ export const Assistant = Schema.Struct({
     completed: Schema.optional(NonNegativeInt),
     // testagent_change start - LLM stream total duration (ms)
     llm: Schema.optional(NonNegativeInt),
+    // 权限确认等待累计 (ms)，随消息落盘，插件重开后可还原
+    permissionWait: Schema.optional(NonNegativeInt),
     // testagent_change end
   }),
   error: Schema.optional(AssistantErrorSchema),

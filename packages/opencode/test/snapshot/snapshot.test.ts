@@ -23,6 +23,8 @@ afterEach(async () => {
 async function bootstrap() {
   return tmpdir({
     git: true,
+    // testagent_change - 检查点默认关闭，快照行为测试需显式开启
+    config: { snapshot: true },
     init: async (dir) => {
       const unique = Math.random().toString(36).slice(2)
       const aContent = `A${unique}`
@@ -537,6 +539,8 @@ test("circular symlinks", async () => {
 test("source project gitignore is respected - ignored files are not snapshotted", async () => {
   await using tmp = await tmpdir({
     git: true,
+    // testagent_change - 检查点默认关闭，此测试需显式开启
+    config: { snapshot: true },
     init: async (dir) => {
       // Create gitignore BEFORE any tracking
       await Filesystem.write(`${dir}/.gitignore`, "*.ignored\nbuild/\nnode_modules/\n")

@@ -62,6 +62,35 @@ export const YoloGetResult = Schema.Struct({
 })
 // testagent_change end
 
+// testagent_change start - 无人值守问答策略 payload（按 session 设置应答依据）
+export const QuestionAnswerEntry = Schema.Struct({
+  id: Schema.String,
+  header: Schema.optional(Schema.String),
+  question: Schema.optional(Schema.String),
+  answer: Schema.String,
+  note: Schema.optional(Schema.String),
+})
+
+export const QuestionAnswerModel = Schema.Struct({
+  providerID: Schema.String,
+  modelID: Schema.String,
+})
+
+export const QuestionPolicySetPayload = Schema.Struct({
+  sessionID: Schema.String,
+  entries: Schema.optional(Schema.Array(QuestionAnswerEntry)),
+  answerModel: Schema.optional(QuestionAnswerModel),
+})
+
+export const QuestionPolicyClearPayload = Schema.Struct({
+  sessionID: Schema.String,
+})
+
+export const QuestionPolicySetResult = Schema.Struct({
+  applied: Schema.Boolean,
+})
+// testagent_change end
+
 // testagent_change start - 服务器 Basic 认证凭据（= web UI 分享链接里的 auth_token）
 export const ServerAuthResult = Schema.Struct({
   username: Schema.String,
@@ -148,6 +177,8 @@ export const TestagentPaths = {
   agentOverrideClear: "/testagent/agent/override",
   yoloSet: "/testagent/yolo", // testagent_change
   yoloGet: "/testagent/yolo", // testagent_change
+  questionPolicySet: "/testagent/question-policy", // testagent_change
+  questionPolicyClear: "/testagent/question-policy", // testagent_change
 } as const
 
 export const TestagentApi = HttpApi.make("testagent").add(
@@ -311,6 +342,34 @@ export const TestagentApi = HttpApi.make("testagent").add(
           identifier: "testagent.yolo.get",
           summary: "Get YOLO mode (global)",
           description: "Query whether YOLO mode is currently enabled.",
+        }),
+      ),
+    )
+    // testagent_change end
+    // testagent_change start - 无人值守问答策略（按 session 设置/清理应答依据）
+    .add(
+      HttpApiEndpoint.put("questionPolicySet", TestagentPaths.questionPolicySet, {
+        payload: QuestionPolicySetPayload,
+        success: described(QuestionPolicySetResult, "Question policy set successfully"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "testagent.questionPolicy.set",
+          summary: "Set unattended question-answer policy for a session",
+          description:
+            "Provide the answer basis entries and optional judgement model for a session. Once set, the session's question tool auto-answers from these entries instead of waiting for a human.",
+        }),
+      ),
+    )
+    .add(
+      HttpApiEndpoint.delete("questionPolicyClear", TestagentPaths.questionPolicyClear, {
+        payload: QuestionPolicyClearPayload,
+        success: described(Schema.Boolean, "Question policy cleared successfully"),
+      }).annotateMerge(
+        OpenApi.annotations({
+          identifier: "testagent.questionPolicy.clear",
+          summary: "Clear unattended question-answer policy for a session",
+          description:
+            "Remove the answer policy for a session, restoring interactive question behavior.",
         }),
       ),
     )

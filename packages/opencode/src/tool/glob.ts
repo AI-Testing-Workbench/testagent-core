@@ -1,8 +1,9 @@
 import path from "path"
-import { Effect, Option, Schema } from "effect"
+import { Effect, Metric, Option, Schema } from "effect" // testagent_change - add Metric
 import * as Stream from "effect/Stream"
 import { InstanceState } from "@/effect/instance-state"
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
+import { globNoFilesFound } from "@opencode-ai/core/effect/observability" // testagent_change
 import { Ripgrep } from "../file/ripgrep"
 import { assertExternalDirectoryEffect } from "./external-directory"
 import DESCRIPTION from "./glob.txt"
@@ -27,17 +28,38 @@ export const GlobTool = Tool.define(
       execute: (params: { pattern: string; path?: string }, ctx: Tool.Context) =>
         Effect.gen(function* () {
           const ins = yield* InstanceState.context
+          
+          // testagent_change start - 智能处理全路径 pattern
+          let pattern = params.pattern
+          let searchPath = params.path
+          
+          // 检查 pattern 是否包含 glob 通配符
+          const hasGlobPattern = /[*?[\]{}]/.test(pattern)
+          
+          // 如果 pattern 是绝对路径且不包含通配符，尝试拆分为目录 + 文件名
+          if (path.isAbsolute(pattern) && !searchPath && !hasGlobPattern) {
+            const stat = yield* fs.stat(pattern).pipe(Effect.option)
+            if (Option.isSome(stat)) {
+              if (stat.value.type === "File") {
+                // 是文件：拆分为目录和文件名
+                searchPath = path.dirname(pattern)
+                pattern = path.basename(pattern)
+              }
+            }
+          }
+          // testagent_change end
+          
           yield* ctx.ask({
             permission: "glob",
-            patterns: [params.pattern],
+            patterns: [pattern],
             always: ["*"],
             metadata: {
-              pattern: params.pattern,
-              path: params.path,
+              pattern,
+              path: searchPath,
             },
           })
 
-          let search = params.path ?? ins.directory
+          let search = searchPath ?? ins.directory
           search = path.isAbsolute(search) ? search : path.resolve(ins.directory, search)
           const info = yield* fs.stat(search).pipe(Effect.catch(() => Effect.succeed(undefined)))
           if (info?.type === "File") {
@@ -47,7 +69,7 @@ export const GlobTool = Tool.define(
 
           const limit = 100
           let truncated = false
-          const files = yield* rg.files({ cwd: search, glob: [params.pattern], signal: ctx.abort }).pipe(
+          const files = yield* rg.files({ cwd: search, glob: [pattern], noIgnore: true, signal: ctx.abort }).pipe(
             Stream.mapEffect((file) =>
               Effect.gen(function* () {
                 const full = path.resolve(search, file)
@@ -72,7 +94,10 @@ export const GlobTool = Tool.define(
           files.sort((a, b) => b.mtime - a.mtime)
 
           const output = []
-          if (files.length === 0) output.push("No files found")
+          if (files.length === 0) {
+            yield* Metric.update(Metric.withAttributes(globNoFilesFound, { session_id: ctx.sessionID }), 1) // testagent_change
+            output.push("No files found")
+          }
           if (files.length > 0) {
             output.push(...files.map((file) => file.path))
             if (truncated) {

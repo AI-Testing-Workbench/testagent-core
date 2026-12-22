@@ -15,7 +15,7 @@ afterEach(async () => {
 })
 
 test("retains cloud sandbox snapshots and restores normal cleanup locally", async () => {
-  await using tmp = await tmpdir({ git: true })
+  await using tmp = await tmpdir({ git: true, config: { snapshot: true } })
   const previous = process.env.TESTAGENT_CLOUD_MODE
   process.env.TESTAGENT_CLOUD_MODE = "1"
   try {

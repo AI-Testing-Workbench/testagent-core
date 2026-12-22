@@ -1,6 +1,7 @@
 import { PlanExitTool } from "./plan"
 import { Session } from "@/session/session"
 import { QuestionTool } from "./question"
+import { QuestionUnattendedTool } from "./question-unattended" // testagent_change
 import { ShellTool } from "./shell"
 import { EditTool } from "./edit"
 import { GlobTool } from "./glob"
@@ -77,7 +78,13 @@ export interface Interface {
   readonly ids: () => Effect.Effect<string[]>
   readonly all: () => Effect.Effect<Tool.Def[]>
   readonly named: () => Effect.Effect<{ task: TaskDef; read: ReadDef }>
-  readonly tools: (model: { providerID: ProviderID; modelID: ModelID; agent: Agent.Info }) => Effect.Effect<Tool.Def[]>
+  readonly tools: (model: {
+    providerID: ProviderID
+    modelID: ModelID
+    agent: Agent.Info
+    /** testagent_change - 无人值守阶段：把 question 工具换成自动应答版 */
+    unattended?: boolean
+  }) => Effect.Effect<Tool.Def[]>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/ToolRegistry") {}
@@ -117,6 +124,10 @@ export const layer: Layer.Layer<
     const task = yield* TaskTool
     const read = yield* ReadTool
     const question = yield* QuestionTool
+    // testagent_change start - 无人值守版 question 工具（工具名相同，按会话替换实现）
+    const questionUnattended = yield* QuestionUnattendedTool
+    const questionUnattendedDef = yield* Tool.init(questionUnattended)
+    // testagent_change end
     const todo = yield* TodoWriteTool
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
@@ -344,8 +355,14 @@ export const layer: Layer.Layer<
         return true
       })
 
+      // testagent_change start - 无人值守阶段按会话替换 question 工具的实现（工具名不变，契约不破）
+      const defs = input.unattended
+        ? filtered.map((tool) => (tool.id === "question" ? questionUnattendedDef : tool))
+        : filtered
+      // testagent_change end
+
       return yield* Effect.forEach(
-        filtered,
+        defs,
         Effect.fnUntraced(function* (tool: Tool.Def) {
           using _ = log.time(tool.id)
           const output = {
