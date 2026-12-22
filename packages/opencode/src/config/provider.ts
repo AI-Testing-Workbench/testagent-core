@@ -60,12 +60,18 @@ export const Model = Schema.Struct({
   variants: Schema.optional(
     Schema.Record(
       Schema.String,
-      Schema.StructWithRest(
-        Schema.Struct({
-          disabled: Schema.optional(Schema.Boolean).annotate({ description: "Disable this variant for the model" }),
-        }),
-        [Schema.Record(Schema.String, Schema.Any)],
+      // testagent_change start - 允许 null 作为「删除变体」的哨兵（前端编辑时发送 { 旧变体名: null }）
+      Schema.NullOr(
+        Schema.StructWithRest(
+          Schema.Struct({
+            disabled: Schema.optional(Schema.NullOr(Schema.Boolean)).annotate({
+              description: "Disable this variant for the model",
+            }),
+          }),
+          [Schema.Record(Schema.String, Schema.Any)],
+        ),
       ),
+      // testagent_change end
     ).annotate({ description: "Variant-specific configuration" }),
   ),
 }).pipe(withStatics((s) => ({ zod: zod(s) })))
