@@ -53,7 +53,14 @@ const Parameters = Schema.Struct({
 type Metadata = {
   /** 无人值守标记 —— webview 据此切换渲染路径 */
   autoAnswered: true
+  /** 每题的应答详情（界面卡片 / OTLP 留痕共用） */
   decisions: QuestionDecision[]
+  /**
+   * 与交互版 question 工具同形状（Question.Answer[] = string[][]），供 webview 的
+   * 通用 question 工具渲染器读取：命中题填 [answer]，未命中题填空数组（界面显示「无答案」）。
+   * 缺省缺这个字段时渲染器 completed() 恒 false，展开后卡片为空。
+   */
+  answers: string[][]
 }
 
 function buildTitle(decisions: QuestionDecision[]): string {
@@ -81,6 +88,12 @@ function buildOutput(decisions: QuestionDecision[]): string {
     "You can continue with these answers. If any answer above rests on an assumption, record it explicitly in the output artifact.",
   )
   return ["Questions were answered automatically (no user was available):", ...lines].join("\n")
+}
+
+export function buildAnswers(decisions: QuestionDecision[]): string[][] {
+  return decisions.map((decision) =>
+    decision.outcome === "answered" && decision.answer ? [decision.answer] : [],
+  )
 }
 
 export const QuestionUnattendedTool = Tool.define(
@@ -129,7 +142,7 @@ export const QuestionUnattendedTool = Tool.define(
           return {
             title: buildTitle(decisions),
             output: buildOutput(decisions),
-            metadata: { autoAnswered: true as const, decisions },
+            metadata: { autoAnswered: true as const, decisions, answers: buildAnswers(decisions) },
           }
         }).pipe(Effect.orDie),
     } as Tool.DefWithoutID<typeof Parameters, Metadata>

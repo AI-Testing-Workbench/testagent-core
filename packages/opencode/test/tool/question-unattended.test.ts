@@ -1,8 +1,9 @@
 // testagent_change - new file
 import { describe, it, expect } from "bun:test"
-import { resolveJudgementModel } from "../../src/tool/question-unattended"
+import { buildAnswers, resolveJudgementModel } from "../../src/tool/question-unattended"
 import { ProviderID, ModelID } from "../../src/provider/schema"
 import type { AnswerPolicy } from "../../src/testagent/question-policy"
+import type { QuestionDecision } from "../../src/testagent/question-answerer"
 
 describe("tool.question-unattended.resolveJudgementModel", () => {
   const sessionModel = { providerID: ProviderID.openai, id: ModelID.make("gpt-5.2") }
@@ -37,3 +38,20 @@ describe("tool.question-unattended.resolveJudgementModel", () => {
     expect(resolveJudgementModel(undefined, { id: ModelID.make("gpt-5.2") })).toBeUndefined()
   })
 })
+
+describe("tool.question-unattended.buildAnswers", () => {
+  it("命中题填 [answer]，未命中题填空数组，与上游渲染器逐题对齐", () => {
+    const decisions: QuestionDecision[] = [
+      { question: "Q1", outcome: "answered", answer: "snake_case", candidateCount: 3 },
+      { question: "Q2", outcome: "unanswered", reason: "没有可用依据", candidateCount: 3 },
+      { question: "Q3", outcome: "answered", answer: "", candidateCount: 3 },
+    ]
+    // 上游 metadata.answers 是 QuestionAnswer[]（string[][]）：[i] 对应第 i 题
+    expect(buildAnswers(decisions)).toEqual([["snake_case"], [], []])
+  })
+
+  it("空 decisions 返回空数组", () => {
+    expect(buildAnswers([])).toEqual([])
+  })
+})
+
