@@ -22,6 +22,7 @@ import * as Log from "@opencode-ai/core/util/log"
 import * as Latency from "@/testagent/latency" // testagent_change - 链路探针
 import * as SnapshotStats from "@/testagent/snapshot-stats" // testagent_change - snapshot 指标
 import * as ToolGap from "@/testagent/tool-gap" // testagent_change - 工具完成→下一轮 LLM 请求间隙
+import * as RepeatGuard from "@/testagent/repeat-guard" // testagent_change - 流式思考/正文重复检测
 import { PermissionWait } from "@/testagent/permission-wait" // testagent_change - 权限等待落盘
 import { isRecord } from "@/util/record"
 import { EventV2 } from "@/v2/event"
@@ -45,12 +46,14 @@ import {
   modelColonTerminated, // testagent_change
   modelAbnormalRecovery, // testagent_change
   modelInvalidJsonHint, // testagent_change
+  modelStreamRepeat, // testagent_change
+  modelStreamGarbled, // testagent_change
 } from "@opencode-ai/core/effect/observability" // testagent_change
 
 const DOOM_LOOP_THRESHOLD = 3
 const log = Log.create({ service: "session.processor" })
 
-export type Result = "compact" | "stop" | "continue" | "recovery" // testagent_change - recovery：注入用户消息后续跑（文本异常终止 / 工具 JSON 解析失败）
+export type Result = "compact" | "stop" | "continue" | "recovery" // testagent_change - recovery：注入用户消息后续跑（文本异常终止 / 工具 JSON 解析失败 / 流式重复）
 
 export type Event = LLM.Event
 
@@ -107,6 +110,8 @@ interface ProcessorContext extends Input {
   needsRecovery: boolean // testagent_change - 需要注入用户消息后续跑
   recoveryText?: string // testagent_change - 注入用户消息续跑时使用的文案
   recoveryLabel?: string // testagent_change - 续跑折叠条标题
+  abortStream: boolean // testagent_change - 流式重复检测命中后停止消费
+  repeatDelta: number  // testagent_change - 累计 delta 次数，用于 Rabin-Karp 节流
 }
 
 type StreamEvent = Event
@@ -174,6 +179,8 @@ export const layer: Layer.Layer<
         reasoningMap: {},
         emitted: false, // testagent_change
         needsRecovery: false, // testagent_change - 初始化恢复标记
+        abortStream: false, // testagent_change - 流式重复检测命中后停止消费
+        repeatDelta: 0, // testagent_change - Rabin-Karp 节流计数
         llmElapsed: 0, // testagent_change
       }
       // testagent_change start - LLM 计时：只累计请求到响应，工具执行/权限/问题等待期间暂停
@@ -188,6 +195,44 @@ export const layer: Layer.Layer<
         if (ctx.llmActiveStart) return
         ctx.llmActiveStart = Date.now()
       }
+      // testagent_change end
+      // testagent_change start - 流式思考/正文重复：检测到重复后停流，交由 recovery 续跑
+      const markAbnormal = Effect.fnUntraced(function* (channel: "thinking" | "content", hit: RepeatGuard.Hit) {
+        yield* Metric.update(
+          Metric.withAttributes(hit.kind === "garbled" ? modelStreamGarbled : modelStreamRepeat, {
+            sessionID: ctx.sessionID,
+            modelID: ctx.model.id,
+            providerID: ctx.model.providerID,
+            channel,
+            kind: hit.kind,
+          }),
+          1,
+        )
+        log.warn("检测到流式异常输出，停止当前生成并续跑", {
+          sessionID: ctx.sessionID,
+          messageID: ctx.assistantMessage.id,
+          channel,
+          kind: hit.kind,
+          period: hit.period,
+          count: hit.count,
+        })
+        if (hit.kind === "garbled") {
+          ctx.recoveryText =
+            channel === "thinking"
+              ? "上一条回复的思考文本流检测到乱码，已中断。请用中文进行输出。"
+              : "上一条回复的正文文本流检测到乱码，已中断。请用中文进行输出。"
+          
+          ctx.recoveryLabel = channel === "thinking" ? "思考输出乱码" : "正文输出乱码"
+        } else {
+          ctx.recoveryText =
+            channel === "thinking"
+              ? "上一条回复的思考文本流末尾出现循环重复片段，已中断。禁止再次输出此重复片段，请继续下一步。"
+              : "上一条回复的正文文本流末尾出现循环重复片段，已中断。禁止再次输出此重复片段，请继续下一步。"
+          ctx.recoveryLabel = channel === "thinking" ? "思考输出重复" : "正文输出重复"
+        }
+        ctx.needsRecovery = true
+        ctx.abortStream = true
+      })
       // testagent_change end
       let aborted = false
       // testagent_change start - AI SDK may execute tools before tool-input-start
@@ -353,6 +398,16 @@ export const layer: Layer.Layer<
             if (!(value.id in ctx.reasoningMap)) return
             ctx.reasoningMap[value.id].text += value.text
             if (value.providerMetadata) ctx.reasoningMap[value.id].metadata = value.providerMetadata
+            // testagent_change start - 思考流重复检测
+            {
+              ctx.repeatDelta++
+              const hit = RepeatGuard.detect(ctx.reasoningMap[value.id].text, ctx.repeatDelta)
+              if (hit) {
+                yield* markAbnormal("thinking", hit)
+                return
+              }
+            }
+            // testagent_change end
             yield* session.updatePartDelta({
               sessionID: ctx.reasoningMap[value.id].sessionID,
               messageID: ctx.reasoningMap[value.id].messageID,
@@ -727,12 +782,13 @@ export const layer: Layer.Layer<
             // testagent_change start - 检测文本以非结束符号结束或为空且无 tool_calls 的情况
             // 当模型返回的文本内容 trim 后以非结束符号（冒号、逗号、顿号、分号等）结束，或为空串，或最后一行只有文本字符和空格，且没有工具调用时，
             // 这可能是模型异常终止的信号，需要自动恢复续跑
+            // abortStream=true 时流已因重复检测停止，recovery 已设置，跳过空文本检测
             const parts = MessageV2.parts(ctx.assistantMessage.id)
             const textParts = parts.filter((p) => p.type === "text") as MessageV2.TextPart[]
             const toolParts = parts.filter((p) => p.type === "tool")
             
             // 只有在没有工具调用的情况下才检测
-            if (toolParts.length === 0) {
+            if (!ctx.abortStream && toolParts.length === 0) {
               // 收集所有文本内容
               const fullText = textParts.map((p) => p.text).join("")
               const trimmedText = fullText.trim()
@@ -888,6 +944,16 @@ export const layer: Layer.Layer<
             // testagent_change end
             ctx.currentText.text += value.text
             if (value.providerMetadata) ctx.currentText.metadata = value.providerMetadata
+            // testagent_change start - 正文流重复检测
+            {
+              ctx.repeatDelta++
+              const hit = RepeatGuard.detect(ctx.currentText.text, ctx.repeatDelta)
+              if (hit) {
+                yield* markAbnormal("content", hit)
+                return
+              }
+            }
+            // testagent_change end
             yield* session.updatePartDelta({
               sessionID: ctx.currentText.sessionID,
               messageID: ctx.currentText.messageID,
@@ -1020,6 +1086,17 @@ export const layer: Layer.Layer<
       })
 
       const halt = Effect.fn("SessionProcessor.halt")(function* (e: unknown) {
+        // testagent_change - 重复检测主动停流时，abort 不能当成用户中断或失败
+        if (ctx.abortStream || ctx.needsRecovery) {
+          slog.info("stream stopped for recovery", {
+            sessionID: ctx.sessionID,
+            messageID: ctx.assistantMessage.id,
+            abortStream: ctx.abortStream,
+            needsRecovery: ctx.needsRecovery,
+            error: errorMessage(e),
+          })
+          return
+        }
         slog.error("process", { error: errorMessage(e), stack: e instanceof Error ? e.stack : undefined })
         const error = parse(e)
         if (MessageV2.ContextOverflowError.isInstance(error)) {
@@ -1065,6 +1142,8 @@ export const layer: Layer.Layer<
             ctx.currentText = undefined
             ctx.emitted = false // testagent_change - 每次重试尝试重新计可见输出
             ctx.reasoningMap = {}
+            ctx.abortStream = false // testagent_change
+            ctx.repeatDelta = 0 // testagent_change
 
             // testagent_change start - 上报「最后工具完成 → 本轮 LLM 请求发出」间隙
             const gap = ToolGap.take(ctx.sessionID)
@@ -1117,7 +1196,7 @@ export const layer: Layer.Layer<
 
                 return handleEvent(event)
               }),
-              Stream.takeUntil(() => ctx.needsCompaction),
+              Stream.takeUntil(() => ctx.needsCompaction || ctx.abortStream), // testagent_change - 重复检测命中后停流
               Stream.runDrain,
             )
 

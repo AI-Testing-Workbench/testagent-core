@@ -25,6 +25,8 @@ import { InstanceState } from "@/effect/instance-state"
 import { User } from "@/testagent/user" // testagent_change
 import { AppFileSystem } from "@opencode-ai/core/filesystem"
 import { Observability } from "@opencode-ai/core/effect/observability"
+import { modelDynamicRegistered } from "@opencode-ai/core/effect/observability" // testagent_change
+import { Metric } from "effect" // testagent_change
 import { memoMap } from "@opencode-ai/core/effect/memo-map"
 import { isRecord } from "@/util/record"
 import { optionalOmitUndefined, withStatics } from "@/util/schema"
@@ -1070,7 +1072,7 @@ function fromModelsDevModel(provider: ModelsDev.Provider, model: ModelsDev.Model
     },
     status: model.status ?? "active",
     headers: {},
-    options: {},
+    options: model.description ? { description: model.description } : {},
     cost: cost(model.cost),
     limit: {
       context: model.limit.context,
@@ -1808,6 +1810,24 @@ const layer: Layer.Layer<
 
       const info = provider.models[modelID]
       if (!info) {
+        // testagent_change start - test-llm 由网关侧解析模型 ID：同族模型存在时复制其配置动态注册，否则照常抛 ModelNotFoundError
+        if (providerID === "test-llm") {
+          // 请求 deepseek-v4 时，模型表里有 deepseek 开头的模型（如 deepseek-chat）即复制其完整配置
+          // （capabilities/limit/cost/options/variants 均继承），仅替换 id/name/api.id；无同族模型则走下方报错。
+          const prefix = modelID.split("-")[0]
+          const base = Object.values(provider.models).find((m) => m.id.split("-")[0] === prefix)
+          if (base) {
+            const model: Model = { ...base, id: modelID, name: modelID, api: { ...base.api, id: modelID } }
+            provider.models[modelID] = model
+            // testagent_change - 上报动态注册埋点：modelID 为网关侧解析的 ID，baseID 为被复制配置的同族模型
+            yield* Metric.update(
+              Metric.withAttributes(modelDynamicRegistered, { modelID, baseID: base.id }),
+              1,
+            )
+            return model
+          }
+        }
+        // testagent_change end
         const available = Object.keys(provider.models)
         const matches = fuzzysort.go(modelID, available, { limit: 3, threshold: -10000 })
         throw new ModelNotFoundError({ providerID, modelID, suggestions: matches.map((m) => m.target) })
