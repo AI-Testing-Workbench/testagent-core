@@ -38,7 +38,6 @@ const RESOURCE_DENYLIST = new Set([
   "testagent.cloud_env",
   "account.username",
   "account.debuggerkey",
-  "user.name",
   "user.path_name",
 ])
 
@@ -80,6 +79,7 @@ export function resource(): { serviceName: string; serviceVersion: string; attri
       "testagent.process_role": processMetadata.processRole,
       "testagent.runtime": process.versions?.bun ? "bun" : "nodejs",
       ...(userID ? { "user.id": userID } : {}),
+      ...(userName ? { "user.name": userName } : {}),
       ...(pathPart.length > 0
         ? {
             "user.org.enterprise": pathPart[0] || "",
@@ -377,10 +377,12 @@ export const layer = !base
 
 // testagent_change start
 let userID = ""
+let userName = ""
 let userPathName = ""
 
-export function setUser(id: string, _name: string, pathName?: string) {
+export function setUser(id: string, name: string, pathName?: string) {
   userID = id
+  userName = name
   userPathName = pathName ?? ""
 }
 
@@ -592,10 +594,9 @@ export const shellCallFailed = Metric.counter("tool.shell.call.failed", {
 export const shellCallNonzero = Metric.counter("tool.shell.call.nonzero", {
   description: "bash 工具非零退出但无已知错误特征的调用（不计入失败率）",
 })
-export const shellCallDuration = Metric.histogram("tool.shell.call.duration", {
+export const shellCallDuration = Metric.gauge("tool.shell.call.duration", {
   description: "bash 工具调用耗时（毫秒，按 shell 类型）",
-  boundaries: MS_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change - 还原为 gauge，直接上报实际耗时标量
 // testagent_change end
 
 // testagent_change start - 「最后工具执行完成 → 下一轮 LLM 请求发出」间隙耗时
