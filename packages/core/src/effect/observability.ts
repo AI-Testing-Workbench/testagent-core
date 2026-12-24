@@ -474,6 +474,9 @@ export const webfetchInvalidUrlScheme = Metric.counter("tool.webfetch.invalid_ur
 export const webfetchResponseTooLarge = Metric.counter("tool.webfetch.response_too_large", { // testagent_change
   description: "Webfetch tool calls where the response exceeds the 5MB size limit", // testagent_change
 }) // testagent_change
+export const modelDynamicRegistered = Metric.counter("provider.model.dynamic_registered", { // testagent_change
+  description: "Models dynamically registered from a same-family base model (e.g. test-llm IDs resolved by the gateway)", // testagent_change
+}) // testagent_change
 
 // testagent_change start - bash tool shell instrumentation.
 // Measures whether a POSIX-compatible shell (ps-bash) fixes the failures that occur
