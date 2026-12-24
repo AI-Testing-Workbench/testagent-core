@@ -840,3 +840,155 @@ it.live("session.processor effect tests mark interruptions aborted without manua
     { git: true, config: (url) => providerCfg(url) },
   ),
 )
+
+it.live("stream repeat guard detects repeating content and returns recovery", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        // Build a string that the period detector will catch:
+        // pattern "abcdefghij" (10 chars) repeated 4 times → 40 chars, period=10, count=4
+        const pattern = "abcdefghij"
+        const repeating = pattern.repeat(4)
+        yield* llm.push(reply().text(repeating).stop())
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "repeat")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "repeat" }],
+          tools: {},
+        })
+
+        const parts = MessageV2.parts(msg.id)
+        const text = parts.find((p): p is MessageV2.TextPart => p.type === "text")
+
+        expect(value).toBe("recovery")
+        expect(handle.recoveryText).toContain("循环重复")
+        expect(text?.text).toBeDefined()
+        expect(text?.text ?? "").toContain(pattern)
+        // no truncation — full text is preserved
+        expect((text?.text ?? "").length).toBeGreaterThanOrEqual(repeating.length)
+        expect(handle.message.error).toBeUndefined()
+      }),
+    { git: true, config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("stream garbled guard detects mixed-script content and returns recovery", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+        const words = ["Astrian", "基础", "مرحبا", "астра"]
+        const text = Array.from({ length: 160 }, (_, i) => `${words[i % words.length]}${i}`).join(" ")
+        yield* llm.push(reply().text(text).stop())
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "garbled")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "garbled" }],
+          tools: {},
+        })
+
+        expect(value).toBe("recovery")
+        expect(handle.recoveryText).toContain("乱码")
+        expect(handle.recoveryLabel).toBe("正文乱码")
+        expect(handle.message.error).toBeUndefined()
+      }),
+    { git: true, config: (url) => providerCfg(url) },
+  ),
+)
+
+it.live("stream repeat guard detects repeating reasoning and returns recovery", () =>
+  provideTmpdirServer(
+    ({ dir, llm }) =>
+      Effect.gen(function* () {
+        const { processors, session, provider } = yield* boot()
+
+        // reasoning_content repeat: pattern "0123456789" x 4 (p=10, count=4 ≥ threshold)
+        const pattern = "0123456789"
+        const repeating = pattern.repeat(4)
+        yield* llm.push(reply().reason(repeating).stop())
+
+        const chat = yield* session.create({})
+        const parent = yield* user(chat.id, "think-repeat")
+        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
+        const handle = yield* processors.create({
+          assistantMessage: msg,
+          sessionID: chat.id,
+          model: mdl,
+        })
+
+        const value = yield* handle.process({
+          user: {
+            id: parent.id,
+            sessionID: chat.id,
+            role: "user",
+            time: parent.time,
+            agent: parent.agent,
+            model: { providerID: ref.providerID, modelID: ref.modelID },
+          } satisfies MessageV2.User,
+          sessionID: chat.id,
+          model: mdl,
+          agent: agent(),
+          system: [],
+          messages: [{ role: "user", content: "think-repeat" }],
+          tools: {},
+        })
+
+        const parts = MessageV2.parts(msg.id)
+        const reasoning = parts.find((p): p is MessageV2.ReasoningPart => p.type === "reasoning")
+
+        expect(value).toBe("recovery")
+        expect(handle.recoveryText).toContain("思考")
+        expect(reasoning?.text).toBeDefined()
+        expect(reasoning?.text ?? "").toContain(pattern)
+        // no truncation — full reasoning text is preserved
+        expect((reasoning?.text ?? "").length).toBeGreaterThanOrEqual(repeating.length)
+        expect(handle.message.error).toBeUndefined()
+      }),
+    { git: true, config: (url) => providerCfg(url) },
+  ),
+)

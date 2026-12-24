@@ -427,7 +427,13 @@ export const modelDuplicateOutputConsecutive = Metric.counter("session.model.dup
   description: "Model returned identical content 3 times consecutively (AAA), auto-continued to prevent infinite loop", // testagent_change
 }) // testagent_change
 export const modelDuplicateOutputInterval = Metric.counter("session.model.duplicate_output.interval", { // testagent_change
-  description: "Model returned identical content 3 times in an A_A_A interval pattern, auto-continued to prevent infinite loop", // testagent_change
+  description: "Model returned an ABABAB interval pattern (A same, B same, A≠B), auto-continued to prevent infinite loop", // testagent_change
+}) // testagent_change
+export const modelStreamRepeat = Metric.counter("session.model.stream_repeat", { // testagent_change
+  description: "Model thinking or content streamed a repeating cycle; truncated and auto-continued", // testagent_change
+}) // testagent_change
+export const modelStreamGarbled = Metric.counter("session.model.stream_garbled", { // testagent_change
+  description: "Model thinking or content streamed garbled text (abnormal script switching); truncated and auto-continued", // testagent_change
 }) // testagent_change
 export const modelColonTerminated = Metric.counter("session.model.colon_terminated", { // testagent_change
   description: "Model text output ended with non-terminator (colon, comma, etc) or empty, or last line only has text and spaces, no tool_calls - possible abnormal termination", // testagent_change
@@ -467,6 +473,9 @@ export const webfetchInvalidUrlScheme = Metric.counter("tool.webfetch.invalid_ur
 }) // testagent_change
 export const webfetchResponseTooLarge = Metric.counter("tool.webfetch.response_too_large", { // testagent_change
   description: "Webfetch tool calls where the response exceeds the 5MB size limit", // testagent_change
+}) // testagent_change
+export const modelDynamicRegistered = Metric.counter("provider.model.dynamic_registered", { // testagent_change
+  description: "Models dynamically registered from a same-family base model (e.g. test-llm IDs resolved by the gateway)", // testagent_change
 }) // testagent_change
 
 // testagent_change start - bash tool shell instrumentation.

@@ -1646,8 +1646,8 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               synthetic: true,
               text:
                 kind === "consecutive"
-                  ? "你连续 3 次输出了完全相同的内容（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。"
-                  : "你的输出在多次尝试中间隔重复出现了相同的模式（相同的文本 + 相同的工具调用和参数），触发循环保护。请不要继续使用刚才完全一样的工具和参数，重新规划执行路径，继续完成目标。",
+                  ? "模型持续输出重复的内容及tool_call参数，已中断工具执行。请总结已有信息再继续下一步。"
+                  : "模型持续间隔输出重复的内容及tool_call参数，已中断工具执行。请总结已有信息再继续下一步。",
               metadata: { kind: "recovery", label: "陷入循环" },
             } satisfies MessageV2.TextPart)
             continue
@@ -1931,7 +1931,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             }
 
             // testagent_change start - processor 返回 recovery 时注入用户消息续跑
-            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败
+            // 场景：文本异常终止（中断/空轮/非结束符收尾）、工具调用 JSON 解析失败、流式思考/正文重复
             // 续跑文案由 processor 按场景写入 handle.recoveryText
             if (result === "recovery") {
               yield* slog.info("检测到需要续跑，自动注入 continuation 消息并继续", {

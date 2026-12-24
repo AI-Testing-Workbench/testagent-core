@@ -79,6 +79,7 @@ export const Model = Schema.Struct({
     }),
   ),
   status: Schema.optional(Schema.Literals(["alpha", "beta", "deprecated"])),
+  description: Schema.optional(Schema.String),
   provider: Schema.optional(
     Schema.Struct({ npm: Schema.optional(Schema.String), api: Schema.optional(Schema.String) }),
   ),
@@ -212,7 +213,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service> = Layer.e
       const json = (yield* Effect.tryPromise({
         try: () => response.json(),
         catch: (error) => error,
-      })) as { data?: Array<{ id: string; owned_by?: string; limit?: { context: number; output?: number } }> }
+      })) as { data?: Array<{ id: string; owned_by?: string; description?: string; limit?: { context: number; output?: number } }> }
 
       // testagent_change start - ensure Economy model exists
       const data = json.data ?? []
@@ -233,6 +234,7 @@ export const layer: Layer.Layer<Service, never, AppFileSystem.Service> = Layer.e
         result[item.id] = {
           id: item.id,
           name: item.id,
+          description: item.description,
           family: item.owned_by ?? "test-llm",
           release_date: "",
           attachment: false,
