@@ -84,6 +84,9 @@ export interface Report {
   modelID?: string
   providerID?: string
   platform?: string
+  sessionID?: string
+  messageID?: string
+  callID?: string
 }
 
 /** 失败时记录命令原文：指标属性不带自由文本（高基数），日志带短文本（排查现场）。 */
@@ -108,19 +111,41 @@ export function record(input: Report) {
   ]
   if (failed === "非零退出") {
     updates.push(Metric.update(Metric.withAttributes(shellCallNonzero, base), 1))
-    return updates
   }
-  if (failed) {
-    // testagent_change - 命令原文只进日志，不进指标属性（命令唯一，属于高基数标签）
+  if (failed && failed !== "非零退出") {
     updates.push(Metric.update(Metric.withAttributes(shellCallFailed, { ...base, failure: failed }), 1))
-    const long = input.command.length > MAX_LOG ? `${input.command.slice(0, MAX_LOG)}…` : input.command
-    updates.push(
-      Effect.logWarning(
-        `shell call failed shell="${kind}" style="${styleKind}" failure="${failed}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
-        { shell: kind, style: styleKind, failure: failed, exit: input.code ?? null, ms: input.ms, command: long },
-      ),
-    )
   }
+
+  // testagent_change start - metrics 里删掉的高基数字段（session.id/message.id/call.id/command）
+  // 落到日志属性：Elastic 侧选 Log 数据源仍可聚合查询、按会话/命令排查现场。
+  // 每次 shell 调用固定一条日志（真实失败用 warn，其余用 info）。
+  const long = input.command.length > MAX_LOG ? `${input.command.slice(0, MAX_LOG)}…` : input.command
+  const detail: Record<string, unknown> = {
+    shell: kind,
+    style: styleKind,
+    platform: base.platform,
+    exit: input.code ?? null,
+    ms: input.ms,
+    command: long,
+  }
+  if (failed) detail.failure = failed
+  if (input.sessionID) detail["session.id"] = input.sessionID
+  if (input.messageID) detail["message.id"] = input.messageID
+  if (input.callID) detail["call.id"] = input.callID
+  if (input.modelID) detail.modelID = input.modelID
+  if (input.providerID) detail.providerID = input.providerID
+  updates.push(
+    failed && failed !== "非零退出"
+      ? Effect.logWarning(
+          `shell call failed shell="${kind}" style="${styleKind}" failure="${failed}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
+          detail,
+        )
+      : Effect.logInfo(
+          `shell call shell="${kind}" style="${styleKind}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
+          detail,
+        ),
+  )
+  // testagent_change end
   return updates
 }
 
