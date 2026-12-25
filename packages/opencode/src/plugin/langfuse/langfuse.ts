@@ -32,7 +32,7 @@ function isCloudMode(): boolean {
 const LANGFUSE_BASE_URL = decodeURIComponent(
   atob("aHR0cCUzQSUyRiUyRnRlc3RodWItYWdlbnQtdHJhY2UucGFhc3VhdC5jbWJjaGluYS5jbg=="),
 )
-const VERSION = "1.0.8"
+const VERSION = "1.1.1"
 const TESTAGENT_VERSION = "1.5.4"
 const LANGFUSE_FETCH_TIMEOUT_MS = 10_000
 const LANGFUSE_KEY_LOOKUP_TIMEOUT_MS = 15000
@@ -2586,11 +2586,22 @@ function getBackgroundIngestionQueueSize() {
   return backgroundIngestionEvents.length - backgroundIngestionHead
 }
 
+// Keep terminal trace events independent even when the queue index is rebuilt.
+// Retry handling still uses the original update key.
+const terminalTraceEvents = new WeakSet<object>()
+
+function backgroundUpdateKey(event: any) {
+  return terminalTraceEvents.has(event) ? undefined : getIngestionUpdateKey(event)
+}
+
 function rebuildPendingBackgroundUpdateEvents() {
   pendingBackgroundUpdateEvents.clear()
   for (let index = backgroundIngestionHead; index < backgroundIngestionEvents.length; index += 1) {
-    const updateKey = getIngestionUpdateKey(backgroundIngestionEvents[index])
-    if (updateKey) pendingBackgroundUpdateEvents.set(updateKey, index)
+    const event = backgroundIngestionEvents[index]
+    const updateKey = getIngestionUpdateKey(event)
+    if (!updateKey) continue
+    if (terminalTraceEvents.has(event)) pendingBackgroundUpdateEvents.delete(updateKey)
+    else pendingBackgroundUpdateEvents.set(updateKey, index)
   }
 }
 
@@ -2611,7 +2622,7 @@ function compactBackgroundIngestionQueue() {
 
 function removePendingBackgroundUpdateIndexes(start: number, end: number) {
   for (let index = start; index < end; index += 1) {
-    const updateKey = getIngestionUpdateKey(backgroundIngestionEvents[index])
+    const updateKey = backgroundUpdateKey(backgroundIngestionEvents[index])
     if (updateKey && pendingBackgroundUpdateEvents.get(updateKey) === index) {
       pendingBackgroundUpdateEvents.delete(updateKey)
     }
@@ -2971,7 +2982,7 @@ function scheduleBackgroundIngestion(events: any[]) {
   if (events.length === 0) return
 
   for (const event of events) {
-    const updateKey = getIngestionUpdateKey(event)
+    const updateKey = backgroundUpdateKey(event)
     const existingIndex = updateKey ? pendingBackgroundUpdateEvents.get(updateKey) : undefined
     if (existingIndex !== undefined) {
       if (existingIndex >= backgroundIngestionHead) {
@@ -3125,13 +3136,18 @@ function traceEventBody(batch: TraceBatch) {
   }
 }
 
-function enqueueTraceUpsert(batch: TraceBatch) {
+function enqueueTraceUpsert(batch: TraceBatch, terminal = false) {
   const body = traceEventBody(batch)
   const snapshot = JSON.stringify(body)
-  if (lastEnqueuedTraceSnapshots.get(batch.id) === snapshot) return
+  if (!terminal && lastEnqueuedTraceSnapshots.get(batch.id) === snapshot) return
 
   // Langfuse uses trace-create to upsert a trace by body.id.
   const event = buildIngestionEvent("trace-create", body)
+  if (terminal) {
+    terminalTraceEvents.add(event)
+    const key = getIngestionUpdateKey(event)
+    if (key) pendingBackgroundUpdateEvents.delete(key)
+  }
   scheduleBackgroundIngestion([event])
   lastEnqueuedTraceSnapshots.set(batch.id, snapshot)
 }
@@ -5639,10 +5655,14 @@ async function finalizeSessionTerminal(
   const finalText =
     getFinalTraceOutput(traceId, traceOwnerSessionId) ??
     (currentBatch ? getFinalTraceOutputFromBatch(currentBatch) : undefined)
-  if (finalText !== undefined) {
-    updateTraceBatch(traceId, { output: finalText })
-    const batch = traceBatches.get(traceId)
-    if (batch) upsertTraceImmediately(batch, true)
+  if (currentBatch && finalText) {
+    // A short conversation may finish before the first debounced upsert.
+    pendingTraceUpserts.delete(traceId)
+    if (!lastEnqueuedTraceSnapshots.has(traceId)) enqueueTraceUpsert(currentBatch)
+    currentBatch.output = finalText
+    enqueueTraceUpsert(currentBatch, true)
+  } else {
+    flushPendingTraceUpsert(traceId)
   }
 
   scheduleBackgroundIngestionDrain()
