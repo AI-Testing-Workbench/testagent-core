@@ -416,7 +416,7 @@ export const layer: Layer.Layer<
       })
       const beforeTokens = yield* estimate({ messages: input.messages, model })  //testagent_change - estimate tokens before compaction for metrics
       // testagent_change start - 压缩前诊断日志：记录触发信息、可用窗口与 token 估算
-      yield* Effect.logInfo("compaction 开始", {
+      yield* Effect.annotateLogs(Effect.logInfo("compaction 开始"), {
         sessionID: input.sessionID,
         compactionID: input.parentID,
         auto: input.auto,
@@ -611,7 +611,7 @@ export const layer: Layer.Layer<
         yield* Metric.update(Metric.withAttributes(compactionTokensAfter, compAttrs), afterTokens)
         // testagent_change start - 压缩后诊断日志：对比压缩前后 token，便于分析连续压缩
         const summaryTokens = summary ? Token.estimate(summary) : 0
-        yield* Effect.logInfo("compaction 完成", {
+        yield* Effect.annotateLogs(Effect.logInfo("compaction 完成"), {
           sessionID: input.sessionID,
           compactionID: input.parentID,
           result,

@@ -135,8 +135,8 @@ export function report(sessionID: string): Effect.Effect<void> {
       Metric.update(Metric.withAttributes(snapshotTotalDuration, attr), total),
       Metric.update(Metric.withAttributes(snapshotMaxDuration, attr), max),
       Metric.update(Metric.withAttributes(snapshotFailed, attr), entry.failed),
-      // testagent_change - 会话级明细走单条日志，可按 session.id 检索
-      Effect.logInfo("session snapshot summary", {
+      // testagent_change - 会话级明细走单条日志，可按 session.id 检索（annotateLogs 才会进 OTLP attributes）
+      Effect.annotateLogs(Effect.logInfo("session snapshot summary"), {
         "session.id": sessionID,
         "snapshot.enabled": entry.enabled,
         "snapshot.vcs": entry.vcs,

@@ -135,15 +135,16 @@ export function record(input: Report) {
   if (input.modelID) detail.modelID = input.modelID
   if (input.providerID) detail.providerID = input.providerID
   updates.push(
-    failed && failed !== "非零退出"
-      ? Effect.logWarning(
-          `shell call failed shell="${kind}" style="${styleKind}" failure="${failed}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
-          detail,
-        )
-      : Effect.logInfo(
-          `shell call shell="${kind}" style="${styleKind}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
-          detail,
-        ),
+    Effect.annotateLogs(
+      failed && failed !== "非零退出"
+        ? Effect.logWarning(
+            `shell call failed shell="${kind}" style="${styleKind}" failure="${failed}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
+          )
+        : Effect.logInfo(
+            `shell call shell="${kind}" style="${styleKind}" exit=${input.code ?? "null"} ms=${input.ms} command="${long}"`,
+          ),
+      detail,
+    ),
   )
   // testagent_change end
   return updates

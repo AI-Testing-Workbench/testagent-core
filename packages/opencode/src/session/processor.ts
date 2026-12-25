@@ -788,13 +788,30 @@ export const layer: Layer.Layer<
             yield* Metric.update(Metric.withAttributes(tokenReasoning, attrs), usage.tokens.reasoning)
             yield* Metric.update(Metric.withAttributes(tokenCacheRead, attrs), usage.tokens.cache.read)
             yield* Metric.update(Metric.withAttributes(tokenCacheWrite, attrs), usage.tokens.cache.write)
-            const total =
-              usage.tokens.input +
-              usage.tokens.output +
-              usage.tokens.reasoning +
-              usage.tokens.cache.read +
-              usage.tokens.cache.write
-            yield* Metric.update(Metric.withAttributes(tokenTotal, attrs), total)
+          const total =
+            usage.tokens.input +
+            usage.tokens.output +
+            usage.tokens.reasoning +
+            usage.tokens.cache.read +
+            usage.tokens.cache.write
+          yield* Metric.update(Metric.withAttributes(tokenTotal, attrs), total)
+          // testagent_change start - session.token.* 去掉 sessionID 后，按消息的明细进日志，
+          // Elastic Log 数据源可按 session.id / message.id 检索聚合。
+          // 注意：Effect.logInfo 第二参数会进 message 而非 CurrentLogAnnotations，
+          // OtlpLogger 只导出后者，必须用 annotateLogs 包装。
+          yield* Effect.annotateLogs(Effect.logInfo("session token usage"), {
+            "session.id": ctx.sessionID,
+            "message.id": ctx.assistantMessage.id,
+            modelID: ctx.model.id,
+            providerID: ctx.model.providerID,
+            "session.token.input": usage.tokens.input,
+            "session.token.output": usage.tokens.output,
+            "session.token.reasoning": usage.tokens.reasoning,
+            "session.token.cache_read": usage.tokens.cache.read,
+            "session.token.cache_write": usage.tokens.cache.write,
+            "session.token.total": total,
+          })
+          // testagent_change end
             yield* session.updatePart({
               id: PartID.ascending(),
               reason: value.finishReason,

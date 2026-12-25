@@ -8,13 +8,11 @@
  * （modelID / providerID / vcs）用于聚合趋势，会话维度的明细统一在本模块汇总成
  * 「一个会话一条」的日志，按 session.id 仍可精确检索。
  *
- * 输出走 Effect Logger（与 latency / snapshot-stats 一致），默认开启；
- * 设置 TESTAGENT_LATENCY=0 可关闭。
+ * 输出走 Effect Logger；一个会话一条，恒开启——会话维度是 session.* 指标
+ * 去掉 sessionID 后的兜底查询通道，不与 latency 降噪开关联动。
  */
 import { Effect } from "effect"
 import type { MessageV2 } from "../session/message-v2"
-
-const ENABLED = process.env.TESTAGENT_LATENCY !== "0"
 
 export type Duration = {
   /** 会话忙碌总时长（秒，含等待） */
@@ -36,8 +34,6 @@ export function report(input: {
   duration: Duration
   messages: MessageV2.WithParts[]
 }): Effect.Effect<void> {
-  if (!ENABLED) return Effect.void
-
   const assistants = input.messages.filter((item) => item.info.role === "assistant")
   if (assistants.length === 0) return Effect.void
 
@@ -79,7 +75,8 @@ export function report(input: {
   }
 
   // 统一用 session.id（与 effect/logger.ts 的归一化规则一致，两个 Logger 输出同名）
-  return Effect.logInfo("session summary", {
+  // 注意：OtlpLogger 只导出 CurrentLogAnnotations，裸 logInfo 第二参数会进 message，必须 annotateLogs 包装。
+  return Effect.annotateLogs(Effect.logInfo("session summary"), {
     "session.id": input.sessionID,
     reason: input.reason,
     modelID,
