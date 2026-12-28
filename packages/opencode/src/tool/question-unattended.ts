@@ -120,6 +120,7 @@ export const QuestionUnattendedTool = Tool.define(
               candidates: entries,
               questions,
               model: resolveJudgementModel(policy, ctx.extra?.model as { providerID?: ProviderID; id?: ModelID } | undefined),
+              sessionID: ctx.sessionID,
             }),
           )
 

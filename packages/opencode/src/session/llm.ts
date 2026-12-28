@@ -6,13 +6,13 @@ import { streamText, wrapLanguageModel, type ModelMessage, type Tool, tool, json
 import { mergeDeep } from "remeda"
 import { GitLabWorkflowLanguageModel } from "gitlab-ai-provider"
 import { ProviderTransform } from "@/provider/transform"
+import { LlmHeaders } from "@/provider/llm-headers" // testagent_change
 import { Config } from "@/config/config"
 import { InstanceState } from "@/effect/instance-state"
 import type { Agent } from "@/agent/agent"
 import type { MessageV2 } from "./message-v2"
 import { Plugin } from "@/plugin"
 import { SystemPrompt } from "./system"
-import { Flag } from "@opencode-ai/core/flag/flag"
 import { llmRequest } from "@opencode-ai/core/effect/observability" // testagent_change
 import { Permission } from "@/permission"
 import { PermissionID } from "@/permission/schema"
@@ -20,8 +20,6 @@ import { Bus } from "@/bus"
 import { Wildcard } from "@/util/wildcard"
 import { SessionID } from "@/session/schema"
 import { Auth } from "@/auth"
-import { Installation } from "@/installation"
-import { InstallationVersion } from "@opencode-ai/core/installation/version"
 import { EffectBridge } from "@/effect/bridge"
 // testagent_change start - YOLO 模式状态
 import { Yolo } from "@/testagent/yolo"
@@ -351,9 +349,16 @@ const live: Layer.Layer<
           })
         : undefined
 
-      const opencodeProjectID = input.model.providerID.startsWith("opencode")
-        ? (yield* InstanceState.context).project.id
-        : undefined
+      // testagent_change start - 出站请求头统一走 LlmHeaders 组装（
+      // 避免网关侧 UA/必带头策略把判定请求拦成 403）
+      const opencodeRequestHeaders = yield* LlmHeaders.build({
+        model: input.model,
+        sessionID: input.sessionID,
+        userMessageID: input.user.id,
+        parentSessionID: input.parentSessionID,
+        modelHeaders: input.model.headers,
+      })
+      // testagent_change end
 
       yield* Metric.update(
         Metric.withAttributes(llmRequest, { sessionID: input.sessionID, providerID: input.model.providerID, modelID: input.model.id }),
@@ -396,19 +401,7 @@ const live: Layer.Layer<
         maxOutputTokens: params.maxOutputTokens,
         abortSignal: input.abort,
         headers: {
-          ...(input.model.providerID.startsWith("opencode")
-            ? {
-                "x-opencode-project": opencodeProjectID,
-                "x-opencode-session": input.sessionID,
-                "x-opencode-request": input.user.id,
-                "x-opencode-client": Flag.OPENCODE_CLIENT,
-                "User-Agent": `testagent/${InstallationVersion}`,
-              }
-            : {
-                "x-session-affinity": input.sessionID,
-                ...(input.parentSessionID ? { "x-parent-session-id": input.parentSessionID } : {}),
-                "User-Agent": `testagent/${InstallationVersion}`,
-              }),
+          ...opencodeRequestHeaders, // testagent_change - 原内联分支逻辑（x-opencode-* / affinity + UA）挪进 LlmHeaders
           ...input.model.headers,
           ...headers,
         },
