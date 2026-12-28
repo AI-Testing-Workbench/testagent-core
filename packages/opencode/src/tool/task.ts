@@ -75,7 +75,7 @@ export const TaskTool = Tool.define(
     ) {
       const cfg = yield* config.get()
       const sid = yield* sessions.get(ctx.sessionID)
-      yield* Metric.update(Metric.withAttributes(taskCall, { sessionID: ctx.sessionID, subagent_type: params.subagent_type, modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
+      yield* Metric.update(Metric.withAttributes(taskCall, { session_id: ctx.sessionID, subagent_type: params.subagent_type, modelID: sid.model?.id ?? "", providerID: sid.model?.providerID ?? "" }), 1)
 
       if (!ctx.extra?.bypassAgentCheck) {
         yield* ctx.ask({

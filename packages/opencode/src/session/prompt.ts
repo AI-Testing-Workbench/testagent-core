@@ -1468,7 +1468,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         const session = yield* sessions.get(input.sessionID).pipe(Effect.orDie)
         yield* revert.cleanup(session)
         const message = yield* createUserMessage(input)
-        yield* Metric.update(Metric.withAttributes(userPrompt, { sessionID: input.sessionID, providerID: message.info.model.providerID, modelID: message.info.model.modelID }), 1)    //testagent_change
+        yield* Metric.update(Metric.withAttributes(userPrompt, { session_id: input.sessionID, providerID: message.info.model.providerID, modelID: message.info.model.modelID }), 1)    //testagent_change
         yield* sessions.touch(input.sessionID)
 
         const permissions: Permission.Ruleset = []
@@ -1614,7 +1614,7 @@ NOTE: At any point in time through this workflow you should feel free to ask the
           if (kind && lastAssistantMsg) {
             yield* Metric.update(
               Metric.withAttributes(kind === "consecutive" ? modelDuplicateOutputConsecutive : modelDuplicateOutputInterval, {
-                sessionID,
+                session_id: sessionID,
               }),
               1,
             )

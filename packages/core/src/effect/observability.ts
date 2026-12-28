@@ -41,7 +41,7 @@ const RESOURCE_DENYLIST = new Set([
   "user.path_name",
 ])
 
-export function resource(): { serviceName: string; serviceVersion: string; attributes: Record<string, string> } {
+export function resource(): { serviceName: string; attributes: Record<string, string> } {
   const processMetadata = ensureProcessMetadata("main")
   const cloudMode = isCloudMode()
   const attributes: Record<string, string> = (() => {
@@ -67,10 +67,10 @@ export function resource(): { serviceName: string; serviceVersion: string; attri
 
   return {
     serviceName: "testagent",
-    serviceVersion: InstallationVersion,
     attributes: {
       ...attributes,
       "deployment.environment.name": InstallationChannel,
+      "testagent.version": InstallationVersion,
       "testagent.client": cloudMode
         ? "cloud"
         : process.env["KILO_CLIENT"] === "tscode" || process.env["KILOCODE_FEATURE"] === "tscode-extension" || process.env["KILO_PLATFORM"] === "tscode"
@@ -281,7 +281,7 @@ async function initMetrics() {
     const producer = Effect.runSync(
       Effect.provide(
         makeProducer("delta"),
-        resourceLayer({ serviceName: res.serviceName, serviceVersion: res.serviceVersion, attributes: res.attributes }),
+        resourceLayer({ serviceName: res.serviceName, attributes: res.attributes }),
       ),
     )
     const reader = new PeriodicExportingMetricReader({

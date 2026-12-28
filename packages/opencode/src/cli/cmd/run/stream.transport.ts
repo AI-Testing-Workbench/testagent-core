@@ -817,7 +817,7 @@ function createLayer(input: StreamInput) {
                     permissionWaitTotals.set(input.sessionID, currentTotal + duration)
                      yield* Metric.update(
                        Metric.withAttributes(sessionPermissionDuration, {
-                         sessionID: input.sessionID,
+                         session_id: input.sessionID,
                        }),
                        duration / 1000,
                      )

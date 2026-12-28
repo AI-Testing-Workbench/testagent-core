@@ -120,7 +120,7 @@ export function report(sessionID: string): Effect.Effect<void> {
 
   const total = (entry.trackMs + entry.patchMs) / 1000
   const max = Math.max(entry.maxTrackMs, entry.maxPatchMs) / 1000
-  const attr = { sessionID }
+  const attr = { session_id: sessionID }
 
   return Effect.all(
     [
