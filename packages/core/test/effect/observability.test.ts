@@ -75,6 +75,7 @@ describe("resource", () => {
     setUser("IT011794", "邱文斌", "招商银行/总行/信息技术部/测试中心/测试技术团队/自动化测试室/自动化测试一组")
 
     expect(resource().attributes["user.id"]).toBe("IT011794")
+    expect(resource().attributes["user.name"]).toBe("邱文斌")
     expect(resource().attributes["user.org.enterprise"]).toBe("招商银行")
     expect(resource().attributes["user.org.institution"]).toBe("总行")
     expect(resource().attributes["user.org.department"]).toBe("信息技术部")
@@ -96,7 +97,7 @@ describe("endpoint", () => {
 })
 
 describe("sanitizeAttributes", () => {
-  test("drops high cardinality identifiers", () => {
+  test("drops free text but keeps session dimensions for aggregation", () => {
     expect(
       sanitizeAttributes({
         modelID: "gpt-5",
@@ -107,7 +108,14 @@ describe("sanitizeAttributes", () => {
         command: "ls -la",
         failure: "非零退出",
       }),
-    ).toEqual({ modelID: "gpt-5", failure: "非零退出" })
+    ).toEqual({
+      modelID: "gpt-5",
+      sessionID: "ses_1",
+      session_id: "ses_1",
+      messageID: "msg_1",
+      compactionID: "cmp_1",
+      failure: "非零退出",
+    })
   })
 
   test("truncates long values and caps attribute count", () => {

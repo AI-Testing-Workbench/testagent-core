@@ -72,7 +72,12 @@ export const layer = Layer.effect(
           if (start) {
             data.busyStart.delete(sessionID)
             const elapsed = (Date.now() - start)
-            yield* Metric.update(sessionTotalDuration, elapsed / 1000)
+            yield* Metric.update(
+              Metric.withAttributes(sessionTotalDuration, {
+                sessionID,
+              }),
+              elapsed / 1000,
+            )
             // compute wait time from session messages (safe: catch if db not ready)
             let waitTime = 0
             let messages: MessageV2.WithParts[] = []
@@ -98,9 +103,9 @@ export const layer = Layer.effect(
             }
             waitTime /= 1000
             const actualTime = Math.max(0, elapsed / 1000 - waitTime)
-            // testagent_change - 指标只保留分布（histogram），不带 sessionID
-            yield* Metric.update(sessionWaitDuration, waitTime)
-            yield* Metric.update(sessionActualDuration, actualTime)
+            // testagent_change - 指标带 sessionID 供聚合展示；会话明细另见摘要日志
+            yield* Metric.update(Metric.withAttributes(sessionWaitDuration, { sessionID }), waitTime)
+            yield* Metric.update(Metric.withAttributes(sessionActualDuration, { sessionID }), actualTime)
             // testagent_change - session 维度明细汇总成一条日志，可按 sessionID 检索
             yield* SessionSummaryLog.report({
               sessionID,

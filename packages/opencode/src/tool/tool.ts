@@ -109,7 +109,12 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
                   ),
             ),
             Effect.tapError(() =>
-              Metric.update(failInvalidArgs, 1),
+              Metric.update(
+                Metric.withAttributes(failInvalidArgs, {
+                  session_id: ctx.sessionID,
+                }),
+                1,
+              ),
             ), // testagent_change
           )
           const result = yield* execute(decoded as Schema.Schema.Type<Parameters>, ctx)

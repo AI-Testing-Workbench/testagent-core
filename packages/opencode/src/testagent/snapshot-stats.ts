@@ -101,16 +101,15 @@ export function patch(input: { sessionID: string; elapsed: number; files: number
  * 指标（单位秒，计数类为累加值）：
  *   session.snapshot.enabled          1 = 开启，0 = 关闭
  *   session.snapshot.vcs              1 = git，0 = 其他
- *   session.snapshot.track.duration   track 累计耗时（histogram）
+ *   session.snapshot.track.duration   track 累计耗时
  *   session.snapshot.track.count      track 次数
- *   session.snapshot.patch.duration   patch 累计耗时（histogram）
+ *   session.snapshot.patch.duration   patch 累计耗时
  *   session.snapshot.patch.count      patch 次数
- *   session.snapshot.total.duration   track + patch 总耗时（histogram）
- *   session.snapshot.max.duration     单次最大耗时（histogram）
+ *   session.snapshot.total.duration   track + patch 总耗时
+ *   session.snapshot.max.duration     单次最大耗时
  *   session.snapshot.failed           staging 失败次数
  *
- * testagent_change - 指标不再带 sessionID（否则每个会话一条永久 series）。
- * 会话维度的明细改由每个会话一条摘要日志承载（见下方 logInfo）。
+ * testagent_change - 指标带 sessionID 供聚合展示；会话级明细另附一条摘要日志（见下方 logInfo）。
  */
 export function report(sessionID: string): Effect.Effect<void> {
   if (!ENABLED) return Effect.void
@@ -121,13 +120,12 @@ export function report(sessionID: string): Effect.Effect<void> {
 
   const total = (entry.trackMs + entry.patchMs) / 1000
   const max = Math.max(entry.maxTrackMs, entry.maxPatchMs) / 1000
-  // 只保留低基数维度：vcs 区分 git / 其他，enabled 区分开关状态
-  const attr = { vcs: entry.vcs === "git" ? "git" : "other", enabled: entry.enabled ? "true" : "false" }
+  const attr = { sessionID }
 
   return Effect.all(
     [
-      Metric.update(Metric.withAttributes(snapshotEnabled, attr), 1),
-      Metric.update(Metric.withAttributes(snapshotVcs, attr), 1),
+      Metric.update(Metric.withAttributes(snapshotEnabled, attr), entry.enabled ? 1 : 0),
+      Metric.update(Metric.withAttributes(snapshotVcs, attr), entry.vcs === "git" ? 1 : 0),
       Metric.update(Metric.withAttributes(snapshotTrackDuration, attr), entry.trackMs / 1000),
       Metric.update(Metric.withAttributes(snapshotTrackCount, attr), entry.trackCount),
       Metric.update(Metric.withAttributes(snapshotPatchDuration, attr), entry.patchMs / 1000),

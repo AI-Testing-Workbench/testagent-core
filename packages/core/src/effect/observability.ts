@@ -38,7 +38,6 @@ const RESOURCE_DENYLIST = new Set([
   "testagent.cloud_env",
   "account.username",
   "account.debuggerkey",
-  "user.name",
   "user.path_name",
 ])
 
@@ -80,6 +79,7 @@ export function resource(): { serviceName: string; serviceVersion: string; attri
       "testagent.process_role": processMetadata.processRole,
       "testagent.runtime": process.versions?.bun ? "bun" : "nodejs",
       ...(userID ? { "user.id": userID } : {}),
+      ...(userName ? { "user.name": userName } : {}),
       ...(pathPart.length > 0
         ? {
             "user.org.enterprise": pathPart[0] || "",
@@ -95,18 +95,10 @@ export function resource(): { serviceName: string; serviceVersion: string; attri
   }
 }
 
-// 指标属性安全阀：Metrics 的每个唯一 (指标名 + 属性组合) 都是一条永久 series，
-// 会话/消息级别的 ID 或自由文本一旦进入属性，进程生命周期内只增不减。
-// 这里统一在导出前兜底清洗，覆盖插件等外部注入的属性。
+// 指标属性安全阀：自由文本（命令/堆栈/错误）与 call 级 ID 高基数、只增不减。
+// session/message 级 ID 恢复为聚合维度（看板聚合展示需要），不再在此过滤。
+// 仍统一在导出前兜底清洗，覆盖插件等外部注入的属性。
 const ATTRIBUTE_DENYLIST = new Set([
-  "sessionID",
-  "session_id",
-  "session.id",
-  "messageID",
-  "message_id",
-  "message.id",
-  "compactionID",
-  "compaction.id",
   "callID",
   "call_id",
   "tool.call_id",
@@ -377,22 +369,17 @@ export const layer = !base
 
 // testagent_change start
 let userID = ""
+let userName = ""
 let userPathName = ""
 
-export function setUser(id: string, _name: string, pathName?: string) {
+export function setUser(id: string, name: string, pathName?: string) {
   userID = id
+  userName = name
   userPathName = pathName ?? ""
 }
 
 // 账号凭据不再进入遥测（debuggerkey 曾是 base64 密码）。保留函数以兼容既有调用点。
 export function setAccountInfo(_username: string, _password: string) {}
-// testagent_change end
-
-// testagent_change start - histogram buckets
-// 会话级数值（TTFT、耗时、token）只提供分布，不再按 sessionID/messageID 打点。
-const MS_BUCKETS = Metric.exponentialBoundaries({ start: 50, factor: 2, count: 12 })
-const SECOND_BUCKETS = Metric.exponentialBoundaries({ start: 0.05, factor: 2, count: 14 })
-const TOKEN_BUCKETS = Metric.exponentialBoundaries({ start: 100, factor: 2, count: 16 })
 // testagent_change end
 
 export const failExecution = Metric.counter("tool.fail.execution", {
@@ -410,10 +397,9 @@ export const mcpCallTotal = Metric.counter("tool.call.mcp.total", {
 export const mcpCallFailed = Metric.counter("tool.call.mcp.failed", {
   description: "MCP tool calls that failed or returned an error",
 })
-export const mcpCallDuration = Metric.histogram("tool.call.mcp.duration", {
+export const mcpCallDuration = Metric.gauge("tool.call.mcp.duration", {
   description: "MCP tool call duration (ms)",
-  boundaries: MS_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 export const mcpOperationTotal = Metric.counter("mcp.operation.total", {
   description: "Total MCP client operations (getPrompt/readResource)",
 })
@@ -429,24 +415,21 @@ export const llmRequest = Metric.counter("session.llm.request", {
 export const sessionCompacted = Metric.counter("session.compacted", {
   description: "Total of sessions compacted",
 })
-export const compactionTokensBefore = Metric.histogram("session.compaction.tokens_before", {
+export const compactionTokensBefore = Metric.gauge("session.compaction.tokens_before", {
   description: "Estimated context tokens before compaction",
-  boundaries: TOKEN_BUCKETS,
-}) // testagent_change - gauge -> histogram
-export const compactionTokensAfter = Metric.histogram("session.compaction.tokens_after", {
+}) // testagent_change
+export const compactionTokensAfter = Metric.gauge("session.compaction.tokens_after", {
   description: "Estimated context tokens after compaction",
-  boundaries: TOKEN_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 export const questionAsk = Metric.counter("tool.question.ask", {
   description: "Total question tool calls",
 })
 export const taskCall = Metric.counter("tool.task.call", {
   description: "Total task tool calls",
 })
-export const ttft = Metric.histogram("session.llm.ttft", {
+export const ttft = Metric.gauge("session.llm.ttft", {
   description: "Time to first token (ms)",
-  boundaries: MS_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 export const startupTime = Metric.gauge("server.startup.time", {
   description: "Server startup duration from 'server listening' to all services initialized (ms)",
 })
@@ -471,58 +454,46 @@ export const tokenTotal = Metric.counter("session.token.total", {
 export const userPrompt = Metric.counter("session.user.prompt", {
   description: "User message submissions in sessions",
 })
-export const sessionTotalDuration = Metric.histogram("session.duration.total", {
+export const sessionTotalDuration = Metric.gauge("session.duration.total", {
   description: "Session total duration excluding user wait (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
-export const sessionLlmDuration = Metric.histogram("session.duration.llm", {
+}) // testagent_change
+export const sessionLlmDuration = Metric.gauge("session.duration.llm", {
   description: "Sum of all LLM call durations (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
-export const sessionWaitDuration = Metric.histogram("session.duration.wait", {
+}) // testagent_change
+export const sessionWaitDuration = Metric.gauge("session.duration.wait", {
   description: "Time spent waiting for user input (question/invalid tools) (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
-export const sessionActualDuration = Metric.histogram("session.duration.actual", {
+}) // testagent_change
+export const sessionActualDuration = Metric.gauge("session.duration.actual", {
   description: "Session duration excluding user wait (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
-export const sessionPermissionDuration = Metric.histogram("session.duration.permission", {
+}) // testagent_change
+export const sessionPermissionDuration = Metric.gauge("session.duration.permission", {
   description: "Time spent waiting for permission approval (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 // testagent_change start - snapshot 耗时统计
-// 原先用 gauge 按 sessionID 打点：每会话一条永久 series 且每周期重发。现在
-// enabled/vcs 只作为会话计数（每次会话 +1，按布尔维度聚合），耗时改为 histogram，
-// 会话明细见 session summary 日志。
-export const snapshotEnabled = Metric.counter("session.snapshot.enabled", {
-  description: "Sessions counted by snapshot enabled state",
+export const snapshotEnabled = Metric.gauge("session.snapshot.enabled", {
+  description: "Whether snapshot is enabled for the session (1 = enabled, 0 = disabled)",
 })
-export const snapshotVcs = Metric.counter("session.snapshot.vcs", {
-  description: "Sessions counted by snapshot VCS type",
+export const snapshotVcs = Metric.gauge("session.snapshot.vcs", {
+  description: "VCS type used by snapshot (1 = git, 0 = other)",
 })
-export const snapshotTrackDuration = Metric.histogram("session.snapshot.track.duration", {
+export const snapshotTrackDuration = Metric.gauge("session.snapshot.track.duration", {
   description: "Cumulative time spent in snapshot track for the session (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 export const snapshotTrackCount = Metric.counter("session.snapshot.track.count", {
   description: "Number of snapshot track calls in the session",
 })
-export const snapshotPatchDuration = Metric.histogram("session.snapshot.patch.duration", {
+export const snapshotPatchDuration = Metric.gauge("session.snapshot.patch.duration", {
   description: "Cumulative time spent in snapshot patch for the session (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 export const snapshotPatchCount = Metric.counter("session.snapshot.patch.count", {
   description: "Number of snapshot patch calls in the session",
 })
-export const snapshotTotalDuration = Metric.histogram("session.snapshot.total.duration", {
+export const snapshotTotalDuration = Metric.gauge("session.snapshot.total.duration", {
   description: "Total time spent in snapshot for the session (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
-export const snapshotMaxDuration = Metric.histogram("session.snapshot.max.duration", {
+}) // testagent_change
+export const snapshotMaxDuration = Metric.gauge("session.snapshot.max.duration", {
   description: "Longest single snapshot operation in the session (s)",
-  boundaries: SECOND_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 export const snapshotFailed = Metric.counter("session.snapshot.failed", {
   description: "Number of snapshot staging failures in the session",
 })
@@ -592,10 +563,9 @@ export const shellCallFailed = Metric.counter("tool.shell.call.failed", {
 export const shellCallNonzero = Metric.counter("tool.shell.call.nonzero", {
   description: "bash 工具非零退出但无已知错误特征的调用（不计入失败率）",
 })
-export const shellCallDuration = Metric.histogram("tool.shell.call.duration", {
+export const shellCallDuration = Metric.gauge("tool.shell.call.duration", {
   description: "bash 工具调用耗时（毫秒，按 shell 类型）",
-  boundaries: MS_BUCKETS,
-}) // testagent_change - gauge -> histogram
+}) // testagent_change
 // testagent_change end
 
 // testagent_change start - 「最后工具执行完成 → 下一轮 LLM 请求发出」间隙耗时
@@ -608,11 +578,10 @@ export const shellCallDuration = Metric.histogram("tool.shell.call.duration", {
 //   6) system prompt / toModelMessages 组装
 //   7) process 入口（config.get、token 估算）
 // 并发工具时取最后完成的那个；每个 step 增量累加一次。
-// 会话级明细见「session summary」日志（按 session.id 检索）。
-export const toolToLlmDuration = Metric.histogram("session.tool_to_llm.duration", {
+// 按 sessionID 对增量求和，即为该会话「工具完成 → 下一轮 LLM 请求」的汇总耗时。
+export const toolToLlmTotal = Metric.counter("session.tool_to_llm.total", {
   description:
-    "Gap (ms) from last tool completion to next LLM request send. Includes finish-step finalization, cleanup, loop re-entry, context loading, snapshot.track, tool resolution, prompt assembly, and process entry.",
-  boundaries: MS_BUCKETS,
+    "Sum of gaps (ms) from last tool completion to next LLM request send, incremented per step. Sum by sessionID for the session total. Includes finish-step finalization, cleanup, loop re-entry, context loading, snapshot.track, tool resolution, prompt assembly, and process entry.",
 })
 // testagent_change end
 
