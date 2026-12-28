@@ -111,7 +111,7 @@ function wrap<Parameters extends Schema.Decoder<unknown>, Result extends Metadat
             Effect.tapError(() =>
               Metric.update(
                 Metric.withAttributes(failInvalidArgs, {
-                  session_id: ctx.sessionID,
+                  sessionID: ctx.sessionID,
                 }),
                 1,
               ),

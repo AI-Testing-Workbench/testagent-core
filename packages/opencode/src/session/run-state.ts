@@ -74,7 +74,7 @@ export const layer = Layer.effect(
             const elapsed = (Date.now() - start)
             yield* Metric.update(
               Metric.withAttributes(sessionTotalDuration, {
-                session_id: sessionID,
+                sessionID,
               }),
               elapsed / 1000,
             )
@@ -104,8 +104,8 @@ export const layer = Layer.effect(
             waitTime /= 1000
             const actualTime = Math.max(0, elapsed / 1000 - waitTime)
             // testagent_change - 指标带 sessionID 供聚合展示；会话明细另见摘要日志
-            yield* Metric.update(Metric.withAttributes(sessionWaitDuration, { session_id: sessionID }), waitTime)
-            yield* Metric.update(Metric.withAttributes(sessionActualDuration, { session_id: sessionID }), actualTime)
+            yield* Metric.update(Metric.withAttributes(sessionWaitDuration, { sessionID }), waitTime)
+            yield* Metric.update(Metric.withAttributes(sessionActualDuration, { sessionID }), actualTime)
             // testagent_change - session 维度明细汇总成一条日志，可按 sessionID 检索
             yield* SessionSummaryLog.report({
               sessionID,
