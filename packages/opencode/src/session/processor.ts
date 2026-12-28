@@ -1132,7 +1132,6 @@ export const layer: Layer.Layer<
                 sessionID: ctx.sessionID,
                 modelID: streamInput.model.id,
                 providerID: streamInput.model.providerID,
-                messageID: ctx.assistantMessage.id,
               }),
               ctx.llmElapsed / 1000,
             )
@@ -1142,7 +1141,6 @@ export const layer: Layer.Layer<
                   sessionID: ctx.sessionID,
                   modelID: streamInput.model.id,
                   providerID: streamInput.model.providerID,
-                  messageID: ctx.assistantMessage.id,
                 }),
                 ttftValue,
               )
