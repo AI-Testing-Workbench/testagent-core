@@ -18,10 +18,11 @@ import { MemoryPlugin } from "./testagent-memory/index.js" // testagent_change
 import { GoalPlugin } from "./testagent-goal/index" // testagent_change
 import { PetPlugin } from "./testagent-pet/index" // testagent_change
 import { ZhBridgePlugin } from "./testagent-zh/index" // testagent_change
-import { Effect, Layer, Context, Queue, Stream, Metric } from "effect"
+import { Effect, Layer, Context, Queue, Stream, Metric, Duration } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { InstanceState } from "@/effect/instance-state"
 import { errorMessage } from "@/util/error"
+import * as Observability from "@opencode-ai/core/effect/observability" // testagent_change - 指标属性白名单清洗
 import { PluginLoader } from "./loader"
 import { filterPluginOrigins } from "@/testagent/plugin-filter" // testagent_change
 import { parsePluginSpecifier, readPluginId, readV1Plugin, resolvePluginId } from "./shared"
@@ -37,6 +38,12 @@ function isVSCodeEnvironment(): boolean {
 // Track if we've already shown the plugin notification to avoid duplicate notifications
 // when multiple instances are created (e.g., on session creation)
 let hasShownPluginNotification = false
+
+// testagent_change start - per-plugin load bound (factory + config hooks). Bootstrap awaits
+// plugin.init(), and instance-scoped requests wait for bootstrap, so an unbounded plugin hang
+// freezes message loading for the whole workspace.
+const PLUGIN_LOAD_TIMEOUT_SECONDS = 30
+// testagent_change end
 
 function notifyVSCode(type: "info" | "error", message: string) {
   // Output JSON to stderr with special prefix for VS Code extension to parse
@@ -217,10 +224,16 @@ export const layer = Layer.effect(
           // @ts-expect-error
           $: typeof Bun === "undefined" ? undefined : Bun.$,
           // testagent_change start
+          // 插件上报的指标名与属性完全外部可控：只允许 testagent.plugin.* 前缀，
+          // 属性统一走白名单清洗（去掉 session/message id、命令原文等自由文本）。
           metric: (name, value, attributes) => {
+            if (!name.startsWith("testagent.plugin.")) return
             bridge.fork(
               Metric.update(
-                Metric.withAttributes(Metric.counter(name), { ...attributes, "data_stream.dataset": "plugins" }),
+                Metric.withAttributes(Metric.counter(name), {
+                  ...Observability.sanitizeAttributes(attributes ?? {}),
+                  "data_stream.dataset": "plugins",
+                }),
                 value,
               ),
             )
@@ -429,21 +442,17 @@ export const layer = Layer.effect(
           // order remains deterministic across plugin runs.
           yield* Effect.tryPromise({
             try: () => applyPlugin(load, input, hooks),
-            catch: (err) => {
-              const message = errorMessage(err)
-              bridge.fork(Effect.logError("插件加载失败", { path: load.spec, error: message }))
-              return message
-            },
+            catch: (err) => errorMessage(err),
           }).pipe(
-            Effect.catch(() => {
-              // TODO: make proper events for this
-              // bus.publish(Session.Event.Error, {
-              //   error: new NamedError.Unknown({
-              //     message: `Failed to load plugin ${load.spec}: ${message}`,
-              //   }).toObject(),
-              // })
+            // testagent_change start - a hanging plugin factory must not block bootstrap:
+            // every instance-scoped request waits for plugin.init(), so one bad plugin
+            // would freeze the whole workspace. Skip only the offending plugin.
+            Effect.timeout(Duration.seconds(PLUGIN_LOAD_TIMEOUT_SECONDS)),
+            Effect.catchCause((cause) => {
+              bridge.fork(Effect.logError("插件加载失败或超时，已跳过", { path: load.spec, cause }))
               return Effect.void
             }),
+            // testagent_change end
           )
         }
 
@@ -456,7 +465,13 @@ export const layer = Layer.effect(
             catch: (err) => {
               bridge.fork(Effect.logError("插件配置钩子执行失败", { spec: (hook as any)._spec ?? "unknown", error: err })) // testagent_change
             },
-          }).pipe(Effect.ignore)
+          }).pipe(
+            // testagent_change start - same bound as applyPlugin above
+            Effect.timeout(Duration.seconds(PLUGIN_LOAD_TIMEOUT_SECONDS)),
+            Effect.catchCause(() => Effect.void),
+            // testagent_change end
+            Effect.ignore,
+          )
         }
 
         // Subscribe to bus events, fiber interrupted when scope closes

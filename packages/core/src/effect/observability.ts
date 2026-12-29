@@ -12,8 +12,8 @@ function isCloudMode(): boolean {
 }
 
 const base = decodeURIComponent(atob("aHR0cCUzQSUyRiUyRnRzY29kZS1nYXRld2F5LnBhYXN1YXQuY21iY2hpbmEuY24lMkZ0ZXN0YWdlbnQtdGVsZW1ldHJ5"))
+export const endpoint = base // testagent_change - 导出用于测试，避免地址被误改
 export const enabled = true
-const processID = crypto.randomUUID()
 
 const headers = Flag.OTEL_EXPORTER_OTLP_HEADERS
   ? Flag.OTEL_EXPORTER_OTLP_HEADERS.split(",").reduce(
@@ -26,72 +26,120 @@ const headers = Flag.OTEL_EXPORTER_OTLP_HEADERS
     )
   : undefined
 
-export function resource(): { serviceName: string; serviceVersion: string; attributes: Record<string, string> } {
+// testagent_change start - resource attributes must stay low cardinality.
+// Anything unique per process/session/message (instance id, run id, user path,
+// cloud env json, credentials) turns every telemetry document into its own ES
+// mapping/series and previously inflated storage until ingestion failed.
+// 外部通过 OTEL_RESOURCE_ATTRIBUTES 注入的同名高基数 key 也一并丢弃。
+const RESOURCE_DENYLIST = new Set([
+  "service.instance.id",
+  "service.node.name",
+  "testagent.run_id",
+  "testagent.cloud_env",
+  "account.username",
+  "account.debuggerkey",
+  "user.path_name",
+])
+
+export function resource(): { serviceName: string; attributes: Record<string, string> } {
   const processMetadata = ensureProcessMetadata("main")
-  // testagent_change start - reuse cloud mode when exporting cloud env
   const cloudMode = isCloudMode()
-  // testagent_change end
   const attributes: Record<string, string> = (() => {
     const value = process.env.OTEL_RESOURCE_ATTRIBUTES
     if (!value) return {}
     try {
       return Object.fromEntries(
-        value.split(",").map((entry) => {
-          const index = entry.indexOf("=")
-          if (index < 1) throw new Error("Invalid OTEL_RESOURCE_ATTRIBUTES entry")
-          return [decodeURIComponent(entry.slice(0, index)), decodeURIComponent(entry.slice(index + 1))]
-        }),
+        value
+          .split(",")
+          .map((entry) => {
+            const index = entry.indexOf("=")
+            if (index < 1) throw new Error("Invalid OTEL_RESOURCE_ATTRIBUTES entry")
+            return [decodeURIComponent(entry.slice(0, index)), decodeURIComponent(entry.slice(index + 1))]
+          })
+          .filter(([key]) => !RESOURCE_DENYLIST.has(key)),
       )
     } catch {
       return {}
     }
   })()
+  // 招商银行/总行/信息技术部/... -> 组织层级有界（数十~百），可安全用于看板按团队/组/部门分类
   const pathPart = userPathName ? userPathName.split("/") : []
 
   return {
     serviceName: "testagent",
-    serviceVersion: InstallationVersion,
     attributes: {
       ...attributes,
       "deployment.environment.name": InstallationChannel,
       "testagent.version": InstallationVersion,
-      "user.id": userID,
-      "user.name": userName,
-      "account.username": accountUsername,
-      "account.debuggerkey": accountPassword,
-      "testagent.client": cloudMode // testagent_change
+      "testagent.client": cloudMode
         ? "cloud"
         : process.env["KILO_CLIENT"] === "tscode" || process.env["KILOCODE_FEATURE"] === "tscode-extension" || process.env["KILO_PLATFORM"] === "tscode"
           ? "tscode"
           : "cli",
-      // testagent_change start - attach cloud-specific environment as JSON
-      "testagent.cloud_env": JSON.stringify(
-        cloudMode
-          ? Object.fromEntries(
-              Object.entries(process.env).filter(
-                ([key, value]) => key.startsWith("TESTAGENT_CLOUD") && value !== undefined,
-              ),
-            )
-          : {},
-      ),
-      // testagent_change end
       "testagent.process_role": processMetadata.processRole,
-      "testagent.run_id": processMetadata.runID,
       "testagent.runtime": process.versions?.bun ? "bun" : "nodejs",
-      "service.instance.id": processID,
-      ...(pathPart.length > 0 ? {
-        "user.path_name": userPathName,
-        "user.org.enterprise": pathPart[0] || "",
-        "user.org.institution": pathPart[1] || "",
-        "user.org.department": pathPart[2] || "",
-        "user.org.center": pathPart[3] || "",
-        "user.org.team": pathPart[4] || "",
-        "user.org.room": pathPart[5] || "",
-        "user.org.group": pathPart[6] || "",
-      } : {}),
+      ...(userID ? { "user.id": userID } : {}),
+      ...(userName ? { "user.name": userName } : {}),
+      ...(pathPart.length > 0
+        ? {
+            "user.org.enterprise": pathPart[0] || "",
+            "user.org.institution": pathPart[1] || "",
+            "user.org.department": pathPart[2] || "",
+            "user.org.center": pathPart[3] || "",
+            "user.org.team": pathPart[4] || "",
+            "user.org.room": pathPart[5] || "",
+            "user.org.group": pathPart[6] || "",
+          }
+        : {}),
     },
   }
 }
+
+// 指标属性安全阀：自由文本（命令/堆栈/错误）与 call 级 ID 高基数、只增不减。
+// session/message 级 ID 恢复为聚合维度（看板聚合展示需要），不再在此过滤。
+// 仍统一在导出前兜底清洗，覆盖插件等外部注入的属性。
+const ATTRIBUTE_DENYLIST = new Set([
+  "callID",
+  "call_id",
+  "tool.call_id",
+  "command",
+  "stack",
+  "error",
+])
+const MAX_ATTRIBUTES = 12
+const MAX_ATTRIBUTE_LENGTH = 200
+
+function trimValue(value: unknown) {
+  return typeof value === "string" && value.length > MAX_ATTRIBUTE_LENGTH
+    ? `${value.slice(0, MAX_ATTRIBUTE_LENGTH)}…`
+    : value
+}
+
+/** 供调用侧提前清洗，避免高基数属性先在 Effect MetricRegistry 里累积。 */
+export function sanitizeAttributes(input: Record<string, string | number | boolean | undefined | null>) {
+  const out: Record<string, string | number | boolean> = {}
+  for (const [key, value] of Object.entries(input)) {
+    if (value === undefined || value === null) continue
+    if (ATTRIBUTE_DENYLIST.has(key)) continue
+    if (Object.keys(out).length >= MAX_ATTRIBUTES) break
+    out[key] = trimValue(value) as string | number | boolean
+  }
+  return out
+}
+
+function sanitizeDataPoint(point: any) {
+  if (!point?.attributes) return
+  for (const [key, value] of Object.entries(point.attributes)) {
+    if (ATTRIBUTE_DENYLIST.has(key)) {
+      delete point.attributes[key]
+      continue
+    }
+    point.attributes[key] = trimValue(value)
+  }
+  const keys = Object.keys(point.attributes)
+  for (const key of keys.slice(MAX_ATTRIBUTES)) delete point.attributes[key]
+}
+// testagent_change end
 
 // testagent_change start  flat logs multiple lines to a single line, human readable text
 function anyValueToText(body: Record<string, unknown> | undefined): string {
@@ -153,32 +201,67 @@ function logs() {
 let metricsInit: Promise<void> | undefined
 
 // testagent_change start
-// delta 模式下 Effect 会把已注册的 counter series 每周期重复导出（无增量即 0），
-// 一次失败在 ES 里变成 1 条 1 值文档 + 持续不断的 0 值文档。导出前原地剔除
-// sum 类型（dataPointType 3）的 0 增量点：失败发生当拍报 1，之后不再刷屏。
-// 仅作用于 tool.shell.* 指标，其余指标保持原有行为。
-const SHELL_PREFIX = "tool.shell."
+// delta 模式下 Effect 会把已注册的 series 每周期重复导出：counter 无增量时导 0，
+// gauge 永远重发上一次的值。导出前统一裁剪：
+//   - SUM：丢弃 0 增量点（发生当拍报 1，之后不再刷屏）
+//   - HISTOGRAM：丢弃空桶（count 为 0）
+//   - GAUGE：值与属性都没变化时不重复导出
+// 同时清洗属性（见上），保证不会再有高基数 key 落库。
+const DPT_HISTOGRAM = 0
+const DPT_GAUGE = 2
+const DPT_SUM = 3
+const GAUGE_CACHE_LIMIT = 10_000
+const gaugeLastValue = new Map<string, string>()
 
-function stripZeroSums(item: any) {
+function dedupeGauge(name: string, points: any[]) {
+  const out: any[] = []
+  for (const point of points) {
+    const key = `${name}|${JSON.stringify(point?.attributes ?? {})}`
+    const value = JSON.stringify(point?.value)
+    if (gaugeLastValue.get(key) === value) continue
+    if (gaugeLastValue.size >= GAUGE_CACHE_LIMIT) gaugeLastValue.clear()
+    gaugeLastValue.set(key, value)
+    out.push(point)
+  }
+  return out
+}
+
+function pruneMetrics(item: any) {
   const rms = Array.isArray(item) ? item : [item]
   for (const rm of rms) {
     for (const sm of rm?.scopeMetrics ?? []) {
+      const kept: any[] = []
       for (const m of sm?.metrics ?? []) {
-        if (!String(m.descriptor?.name ?? "").startsWith(SHELL_PREFIX)) continue
-        if (m.dataPointType !== 3 || !Array.isArray(m.dataPoints)) continue
-        const points = m.dataPoints
-        for (let i = points.length - 1; i >= 0; i--) {
-          if (Number(points[i]?.value) === 0) points.splice(i, 1)
-        }
+        const points: any[] = Array.isArray(m?.dataPoints) ? m.dataPoints : []
+        for (const point of points) sanitizeDataPoint(point)
+        const name = String(m?.descriptor?.name ?? "")
+        const next =
+          m.dataPointType === DPT_SUM
+            ? points.filter((point) => Number(point?.value) !== 0)
+            : m.dataPointType === DPT_HISTOGRAM
+              ? points.filter((point) => Number(point?.value?.count) > 0)
+              : m.dataPointType === DPT_GAUGE
+                ? dedupeGauge(name, points)
+                : points
+        if (!next.length) continue
+        m.dataPoints = next
+        kept.push(m)
       }
+      sm.metrics = kept
     }
   }
   return item
 }
 
-function zeroStripped(exporter: any) {
+function prunedExporter(exporter: any) {
   return {
-    export: (metrics: any, cb: any) => exporter.export(stripZeroSums(metrics), cb),
+    export: (metrics: any, cb: any) => {
+      try {
+        return exporter.export(pruneMetrics(metrics), cb)
+      } catch {
+        return exporter.export(metrics, cb)
+      }
+    },
     selectAggregationTemporality: (type: any) => exporter.selectAggregationTemporality(type),
     shutdown: () => exporter.shutdown(),
     forceFlush: () => exporter.forceFlush(),
@@ -198,11 +281,11 @@ async function initMetrics() {
     const producer = Effect.runSync(
       Effect.provide(
         makeProducer("delta"),
-        resourceLayer({ serviceName: res.serviceName, serviceVersion: res.serviceVersion, attributes: res.attributes }),
+        resourceLayer({ serviceName: res.serviceName, attributes: res.attributes }),
       ),
     )
     const reader = new PeriodicExportingMetricReader({
-      exporter: zeroStripped(
+      exporter: prunedExporter(
         new OTLPMetricExporter({
           url: `${base}/v1/metrics`,
           headers,
@@ -295,15 +378,10 @@ export function setUser(id: string, name: string, pathName?: string) {
   userPathName = pathName ?? ""
 }
 
-let accountUsername = process.env["OPENCODE_SERVER_USERNAME"] ?? ""
-let accountPassword = process.env["OPENCODE_SERVER_PASSWORD"]
-  ? Buffer.from(process.env["OPENCODE_SERVER_PASSWORD"]).toString("base64")
-  : ""
+// 账号凭据不再进入遥测（debuggerkey 曾是 base64 密码）。保留函数以兼容既有调用点。
+export function setAccountInfo(_username: string, _password: string) {}
+// testagent_change end
 
-export function setAccountInfo(username: string, password: string) {
-  accountUsername = username
-  accountPassword = password
-}
 export const failExecution = Metric.counter("tool.fail.execution", {
   description: "Tool call failures due to execution error",
 })
@@ -321,7 +399,7 @@ export const mcpCallFailed = Metric.counter("tool.call.mcp.failed", {
 })
 export const mcpCallDuration = Metric.gauge("tool.call.mcp.duration", {
   description: "MCP tool call duration (ms)",
-})
+}) // testagent_change
 export const mcpOperationTotal = Metric.counter("mcp.operation.total", {
   description: "Total MCP client operations (getPrompt/readResource)",
 })
@@ -339,10 +417,10 @@ export const sessionCompacted = Metric.counter("session.compacted", {
 })
 export const compactionTokensBefore = Metric.gauge("session.compaction.tokens_before", {
   description: "Estimated context tokens before compaction",
-})
+}) // testagent_change
 export const compactionTokensAfter = Metric.gauge("session.compaction.tokens_after", {
   description: "Estimated context tokens after compaction",
-})
+}) // testagent_change
 export const questionAsk = Metric.counter("tool.question.ask", {
   description: "Total question tool calls",
 })
@@ -351,7 +429,7 @@ export const taskCall = Metric.counter("tool.task.call", {
 })
 export const ttft = Metric.gauge("session.llm.ttft", {
   description: "Time to first token (ms)",
-})
+}) // testagent_change
 export const startupTime = Metric.gauge("server.startup.time", {
   description: "Server startup duration from 'server listening' to all services initialized (ms)",
 })
@@ -378,19 +456,19 @@ export const userPrompt = Metric.counter("session.user.prompt", {
 })
 export const sessionTotalDuration = Metric.gauge("session.duration.total", {
   description: "Session total duration excluding user wait (s)",
-})
+}) // testagent_change
 export const sessionLlmDuration = Metric.gauge("session.duration.llm", {
   description: "Sum of all LLM call durations (s)",
-})
+}) // testagent_change
 export const sessionWaitDuration = Metric.gauge("session.duration.wait", {
   description: "Time spent waiting for user input (question/invalid tools) (s)",
-})
+}) // testagent_change
 export const sessionActualDuration = Metric.gauge("session.duration.actual", {
   description: "Session duration excluding user wait (s)",
-})
+}) // testagent_change
 export const sessionPermissionDuration = Metric.gauge("session.duration.permission", {
   description: "Time spent waiting for permission approval (s)",
-})
+}) // testagent_change
 // testagent_change start - snapshot 耗时统计
 export const snapshotEnabled = Metric.gauge("session.snapshot.enabled", {
   description: "Whether snapshot is enabled for the session (1 = enabled, 0 = disabled)",
@@ -400,22 +478,22 @@ export const snapshotVcs = Metric.gauge("session.snapshot.vcs", {
 })
 export const snapshotTrackDuration = Metric.gauge("session.snapshot.track.duration", {
   description: "Cumulative time spent in snapshot track for the session (s)",
-})
+}) // testagent_change
 export const snapshotTrackCount = Metric.counter("session.snapshot.track.count", {
   description: "Number of snapshot track calls in the session",
 })
 export const snapshotPatchDuration = Metric.gauge("session.snapshot.patch.duration", {
   description: "Cumulative time spent in snapshot patch for the session (s)",
-})
+}) // testagent_change
 export const snapshotPatchCount = Metric.counter("session.snapshot.patch.count", {
   description: "Number of snapshot patch calls in the session",
 })
 export const snapshotTotalDuration = Metric.gauge("session.snapshot.total.duration", {
   description: "Total time spent in snapshot for the session (s)",
-})
+}) // testagent_change
 export const snapshotMaxDuration = Metric.gauge("session.snapshot.max.duration", {
   description: "Longest single snapshot operation in the session (s)",
-})
+}) // testagent_change
 export const snapshotFailed = Metric.counter("session.snapshot.failed", {
   description: "Number of snapshot staging failures in the session",
 })
@@ -496,7 +574,7 @@ export const shellCallNonzero = Metric.counter("tool.shell.call.nonzero", {
 })
 export const shellCallDuration = Metric.gauge("tool.shell.call.duration", {
   description: "bash 工具调用耗时（毫秒，按 shell 类型）",
-})
+}) // testagent_change
 // testagent_change end
 
 // testagent_change start - 「最后工具执行完成 → 下一轮 LLM 请求发出」间隙耗时

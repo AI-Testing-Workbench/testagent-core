@@ -41,7 +41,7 @@ import {
   tokenCacheWrite,
   tokenTotal,
   sessionLlmDuration,
-  toolToLlmTotal, // testagent_change
+  toolToLlmTotal, // testagent_change - counter，按 sessionID 求和得会话汇总耗时
   modelOutputAbnormal, // testagent_change
   modelColonTerminated, // testagent_change
   modelAbnormalRecovery, // testagent_change
@@ -352,12 +352,12 @@ export const layer: Layer.Layer<
         } else if (error instanceof Question.RejectedError) {
           ctx.blocked = ctx.shouldBreak
         } else {
-          yield* Metric.update(
-            Metric.withAttributes(failExecution, {
-              sessionID: ctx.sessionID,
-              modelID: input.model.id,
-              providerID: input.model.providerID,
-            }),
+            yield* Metric.update(
+              Metric.withAttributes(failExecution, {
+                sessionID: ctx.sessionID,
+                modelID: input.model.id,
+                providerID: input.model.providerID,
+              }),
             1,
           )
         }
@@ -460,6 +460,7 @@ export const layer: Layer.Layer<
                 sessionID: ctx.sessionID,
                 modelID: input.model.id,
                 providerID: input.model.providerID,
+                "tool.name": value.toolName,
               }),
               1,
             ) // testagent_change
@@ -825,9 +826,9 @@ export const layer: Layer.Layer<
                 if (endsWithNonTerminator || trimmedText === "") {
                   // 记录异常终止处理次数
                   yield* Metric.update(
-                    Metric.withAttributes(modelAbnormalRecovery, {
-                      sessionID: ctx.sessionID,
-                      modelID: ctx.model.id,
+                  Metric.withAttributes(modelAbnormalRecovery, {
+                    sessionID: ctx.sessionID,
+                    modelID: ctx.model.id,
                       providerID: ctx.model.providerID,
                       finishReason: value.finishReason,
                     }),
@@ -842,7 +843,7 @@ export const layer: Layer.Layer<
               }
             }
             // testagent_change end
-            const attrs = { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID }
+            const attrs = { sessionID: ctx.sessionID, modelID: ctx.model.id, providerID: ctx.model.providerID } // testagent_change
             yield* Metric.update(Metric.withAttributes(tokenInput, attrs), usage.tokens.input)
             yield* Metric.update(Metric.withAttributes(tokenOutput, attrs), usage.tokens.output)
             yield* Metric.update(Metric.withAttributes(tokenReasoning, attrs), usage.tokens.reasoning)
@@ -1210,7 +1211,6 @@ export const layer: Layer.Layer<
                 sessionID: ctx.sessionID,
                 modelID: streamInput.model.id,
                 providerID: streamInput.model.providerID,
-                messageID: ctx.assistantMessage.id,
               }),
               ctx.llmElapsed / 1000,
             )
@@ -1220,7 +1220,6 @@ export const layer: Layer.Layer<
                   sessionID: ctx.sessionID,
                   modelID: streamInput.model.id,
                   providerID: streamInput.model.providerID,
-                  messageID: ctx.assistantMessage.id,
                 }),
                 ttftValue,
               )
@@ -1233,7 +1232,6 @@ export const layer: Layer.Layer<
                   reason: "effect_interrupt",
                   messageID: ctx.assistantMessage.id,
                   hasError: Boolean(ctx.assistantMessage.error),
-                  context:ctx,
                 })
                 aborted = true
                 // testagent_change start - record partial LLM duration on interrupt
