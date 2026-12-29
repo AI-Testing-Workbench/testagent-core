@@ -36,6 +36,7 @@ export type Kind = "period" | "line" | "char-split" | "ngram-density" | "line-pr
 
 export type Hit = {
   kind: Kind
+  sample: string
   period?: number
   count: number
 }
@@ -74,7 +75,7 @@ function cycle(text: string, runHash = true): Hit | undefined {
     if (!enough(p, n)) continue
     if (!primitive(s, p)) continue
     if (s.slice(s.length - p).trim() === "") continue
-    return { kind: "period", period: p, count: n }
+    return { kind: "period", period: p, count: n, sample: s.slice(-p) }
   }
 
   // ── 1b. 大周期 Rabin-Karp 检测 (p ∈ (512, 1024]) ────────
@@ -82,7 +83,7 @@ function cycle(text: string, runHash = true): Hit | undefined {
   const maxHash = Math.min(MAX_P_HASH, Math.floor(s.length / 2))
   if (runHash && maxHash > MAX_P_EXACT) {
     const hit = cycleHash(s, MAX_P_EXACT + 1, maxHash)
-    if (hit && primitive(s, hit.p)) return { kind: "period", period: hit.p, count: hit.n }
+    if (hit && primitive(s, hit.p)) return { kind: "period", period: hit.p, count: hit.n, sample: s.slice(-hit.p) }
   }
 }
 
@@ -158,7 +159,7 @@ function rows(text: string): Hit | undefined {
     while (i >= 0 && lines[i] === row) { n++; i-- }
     // 短行（< 8 chars）循环更常见，门槛低一点
     const need = trimmed.length >= 40 ? 3 : trimmed.length >= 8 ? 6 : 10
-    if (n >= need) return { kind: "line", period: row.length + 1, count: n }
+    if (n >= need) return { kind: "line", period: row.length + 1, count: n, sample: row }
   }
 
   // B. 非连续高频行（dominant）：某个非空行出现次数占窗口非空行数 >= 40% 且绝对次数 >= 10
@@ -174,7 +175,7 @@ function rows(text: string): Hit | undefined {
     }
     for (const [line, count] of freq) {
       if (count >= 10 && count / nonEmpty.length >= 0.4) {
-        return { kind: "line", period: line.length + 1, count }
+        return { kind: "line", period: line.length + 1, count, sample: line }
       }
     }
   }
@@ -195,7 +196,8 @@ function charSplit(text: string): Hit | undefined {
     if (l.trim().length === 1) single++
   }
   if (single < 40 || single / lines.length < 0.3) return
-  return { kind: "char-split", period: 1, count: single }
+  const sample = lines.map((line) => line.trim()).filter((line) => line.length === 1).slice(0, 8).join("\n")
+  return { kind: "char-split", period: 1, count: single, sample }
 }
 
 /**
@@ -220,7 +222,7 @@ function ngramDensity(text: string): Hit | undefined {
     if (c > top) { top = c; gram = g }
   }
   if (top / total < 0.35) return
-  return { kind: "ngram-density", period: N, count: top }
+  return { kind: "ngram-density", period: N, count: top, sample: gram }
 }
 
 /**
@@ -234,6 +236,7 @@ function garbled(text: string): Hit | undefined {
   if (total < 3) return undefined
 
   let count = 0
+  let offset = 0
   for (let start = 0; start + size <= chars.length; start += size) {
     const scripts = new Set<string>()
     let prev: string | undefined
@@ -245,10 +248,13 @@ function garbled(text: string): Hit | undefined {
       if (prev && prev !== current) switches++
       prev = current
     }
-    if (scripts.size >= 3 && switches >= 8) count++
+    if (scripts.size >= 3 && switches >= 8) {
+      offset = start
+      count++
+    }
   }
   if (count < 3 || count / total < 0.6) return undefined
-  return { kind: "garbled", count }
+  return { kind: "garbled", count, sample: chars.slice(offset, offset + size).join("") }
 }
 
 /**
@@ -272,12 +278,9 @@ function linePrefix(text: string): Hit | undefined {
     const ch = Array.from(l.trimStart())[0]
     if (ch && /^[\p{Script=Han}A-Za-z]$/u.test(ch)) freq.set(ch, (freq.get(ch) ?? 0) + 1)
   }
-  let top = 0
-  for (const n of freq.values()) {
-    if (n > top) top = n
+  for (const [sample, count] of freq) {
+    if (count / lines.length >= 0.8) return { kind: "line-prefix", period: 1, count, sample }
   }
-  if (top / lines.length < 0.8) return
-  return { kind: "line-prefix", period: 1, count: top }
 }
 
 function repeats(s: string, p: number) {

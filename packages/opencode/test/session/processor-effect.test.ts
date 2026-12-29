@@ -847,10 +847,8 @@ it.live("stream repeat guard detects repeating content and returns recovery", ()
       Effect.gen(function* () {
         const { processors, session, provider } = yield* boot()
 
-        // Build a string that the period detector will catch:
-        // pattern "abcdefghij" (10 chars) repeated 4 times → 40 chars, period=10, count=4
         const pattern = "abcdefghij"
-        const repeating = pattern.repeat(4)
+        const repeating = pattern.repeat(8) // testagent_change - minimum for a 10-character cycle
         yield* llm.push(reply().text(repeating).stop())
 
         const chat = yield* session.create({})
@@ -885,6 +883,12 @@ it.live("stream repeat guard detects repeating content and returns recovery", ()
 
         expect(value).toBe("recovery")
         expect(handle.recoveryText).toContain("循环重复")
+        // testagent_change start
+        expect(handle.recoveryLabel).toBe("模型正文输出重复")
+        expect(handle.recoveryEvidence).toContain('重复片段：`"abcdefghij"`')
+        expect(handle.recoveryReason).toContain("正文文本流")
+        expect(handle.recoveryEvidence).toContain("连续出现 8 次")
+        // testagent_change end
         expect(text?.text).toBeDefined()
         expect(text?.text ?? "").toContain(pattern)
         // no truncation — full text is preserved
@@ -895,60 +899,86 @@ it.live("stream repeat guard detects repeating content and returns recovery", ()
   ),
 )
 
-it.live("stream garbled guard detects mixed-script content and returns recovery", () =>
-  provideTmpdirServer(
-    ({ dir, llm }) =>
-      Effect.gen(function* () {
-        const { processors, session, provider } = yield* boot()
-        const words = ["Astrian", "基础", "مرحبا", "астра"]
-        const text = Array.from({ length: 160 }, (_, i) => `${words[i % words.length]}${i}`).join(" ")
-        yield* llm.push(reply().text(text).stop())
-
-        const chat = yield* session.create({})
-        const parent = yield* user(chat.id, "garbled")
-        const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
-        const mdl = yield* provider.getModel(ref.providerID, ref.modelID)
-        const handle = yield* processors.create({
-          assistantMessage: msg,
-          sessionID: chat.id,
-          model: mdl,
-        })
-
-        const value = yield* handle.process({
-          user: {
-            id: parent.id,
+// testagent_change start
+const words = ["Astrian", "基础", "مرحبا", "астра"]
+const mixed = Array.from({ length: 160 }, (_, i) => `${words[i % words.length]}${i}`).join(" ")
+const spaced = Array.from({ length: 13 }, (_, i) => `exit。\n第${i}行`).join("\n")
+const long = "A".repeat(119) + "😀END"
+for (const sample of [
+  { stream: reply().text(" \n "), label: "模型输出为空", reason: "未输出任何内容", evidence: "正文长度为 0" },
+  { stream: reply().text("下一步： \n"), label: "模型输出被截断", reason: "非结束符号", evidence: "末尾符号为“：”" },
+  {
+    stream: reply().text(mixed), label: "模型正文输出乱码", reason: "文字系统", evidence: "13 个文本块",
+    snippet: '异常文本摘录：`"trian144 基础145 مرحبا146',
+  },
+  { stream: reply().reason(mixed), label: "模型思考输出乱码", reason: "思考", evidence: "13 个文本块" },
+  {
+    stream: reply().text("`ab`\n".repeat(10)), label: "模型正文输出重复", reason: "正文文本流", evidence: "出现 10 次",
+    snippet: '重复行内容：``"`ab`"``',
+  },
+  {
+    stream: reply().text(spaced), label: "模型正文输出重复", reason: "正文文本流", evidence: "出现 13 次",
+    snippet: '重复行内容：`"exit。"`',
+  },
+  {
+    stream: reply().text(long.repeat(3)), label: "模型正文输出重复", reason: "正文文本流", evidence: "连续出现 3 次",
+    snippet: '😀"`…（已截取前 120 个字符）',
+  },
+  {
+    stream: reply().text(Array.from({ length: 40 }, (_, i) => String.fromCharCode(0x4e00 + i)).join("\n")),
+    label: "模型正文输出重复", reason: "正文文本流", evidence: "40 行只包含一个字符", snippet: '单字符行摘录：`"一\\n丁\\n丂',
+  },
+  {
+    stream: reply().text("x".repeat(204) + "."), label: "模型正文输出重复", reason: "正文文本流", evidence: "出现 201 次",
+    snippet: '高频片段：`"xxxx"`',
+  },
+  {
+    stream: reply().text(Array.from({ length: 10 }, (_, i) => `课文 ${i}`).join("\n")),
+    label: "模型正文输出重复", reason: "正文文本流", evidence: "10 行以同一个字符开头", snippet: '行首字符：`"课"`',
+  },
+]) {
+  it.live(`reply recovery: ${sample.label} – ${sample.evidence}`, () =>
+    provideTmpdirServer(
+      ({ dir, llm }) =>
+        Effect.gen(function* () {
+          const services = yield* boot()
+          yield* llm.push(sample.stream.stop())
+          const chat = yield* services.session.create({})
+          const parent = yield* user(chat.id, "hi")
+          const msg = yield* assistant(chat.id, parent.id, path.resolve(dir))
+          const model = yield* services.provider.getModel(ref.providerID, ref.modelID)
+          const handle = yield* services.processors.create({ assistantMessage: msg, sessionID: chat.id, model })
+          const result = yield* handle.process({
+            user: parent,
             sessionID: chat.id,
-            role: "user",
-            time: parent.time,
-            agent: parent.agent,
-            model: { providerID: ref.providerID, modelID: ref.modelID },
-          } satisfies MessageV2.User,
-          sessionID: chat.id,
-          model: mdl,
-          agent: agent(),
-          system: [],
-          messages: [{ role: "user", content: "garbled" }],
-          tools: {},
-        })
-
-        expect(value).toBe("recovery")
-        expect(handle.recoveryText).toContain("乱码")
-        expect(handle.recoveryLabel).toBe("正文乱码")
-        expect(handle.message.error).toBeUndefined()
-      }),
-    { git: true, config: (url) => providerCfg(url) },
-  ),
-)
-
+            model,
+            agent: agent(),
+            system: [],
+            messages: [{ role: "user", content: "hi" }],
+            tools: {},
+          })
+          expect(result).toBe("recovery")
+          expect(handle.recoveryLabel).toBe(sample.label)
+          expect(handle.recoveryReason).toContain(sample.reason)
+          expect(handle.recoveryEvidence).toContain(sample.evidence)
+          if (sample.snippet) expect(handle.recoveryEvidence).toContain(sample.snippet)
+          if (!sample.snippet) expect(handle.recoveryEvidence).not.toContain("摘录：")
+          if (sample.label.endsWith("乱码")) expect(handle.recoveryText).toContain("乱码")
+          expect(handle.message.error).toBeUndefined()
+        }),
+      { git: true, config: providerCfg },
+    ),
+  )
+}
+// testagent_change end
 it.live("stream repeat guard detects repeating reasoning and returns recovery", () =>
   provideTmpdirServer(
     ({ dir, llm }) =>
       Effect.gen(function* () {
         const { processors, session, provider } = yield* boot()
 
-        // reasoning_content repeat: pattern "0123456789" x 4 (p=10, count=4 ≥ threshold)
         const pattern = "0123456789"
-        const repeating = pattern.repeat(4)
+        const repeating = pattern.repeat(8) // testagent_change - minimum for a 10-character cycle
         yield* llm.push(reply().reason(repeating).stop())
 
         const chat = yield* session.create({})
@@ -983,6 +1013,13 @@ it.live("stream repeat guard detects repeating reasoning and returns recovery", 
 
         expect(value).toBe("recovery")
         expect(handle.recoveryText).toContain("思考")
+        // testagent_change start
+        expect(handle.recoveryLabel).toBe("模型思考输出重复")
+        expect(handle.recoveryReason).toContain("思考文本流")
+        expect(handle.recoveryEvidence).toContain("长度为 10")
+        expect(handle.recoveryEvidence).toContain("连续出现 8 次")
+        expect(handle.recoveryEvidence).not.toContain(pattern)
+        // testagent_change end
         expect(reasoning?.text).toBeDefined()
         expect(reasoning?.text ?? "").toContain(pattern)
         // no truncation — full reasoning text is preserved
