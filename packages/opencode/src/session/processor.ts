@@ -61,6 +61,10 @@ export interface Handle {
   readonly message: MessageV2.Assistant
   readonly recoveryText?: string // testagent_change - recovery 注入用户消息时使用的续跑文案
   readonly recoveryLabel?: string // testagent_change - 续跑折叠条标题
+  // testagent_change start
+  readonly recoveryReason?: string
+  readonly recoveryEvidence?: string
+  // testagent_change end
   readonly updateToolCall: (
     toolCallID: string,
     update: (part: MessageV2.ToolPart) => MessageV2.ToolPart,
@@ -110,6 +114,10 @@ interface ProcessorContext extends Input {
   needsRecovery: boolean // testagent_change - 需要注入用户消息后续跑
   recoveryText?: string // testagent_change - 注入用户消息续跑时使用的文案
   recoveryLabel?: string // testagent_change - 续跑折叠条标题
+  // testagent_change start
+  recoveryReason?: string
+  recoveryEvidence?: string
+  // testagent_change end
   abortStream: boolean // testagent_change - 流式重复检测命中后停止消费
   repeatDelta: number  // testagent_change - 累计 delta 次数，用于 Rabin-Karp 节流
 }
@@ -216,19 +224,39 @@ export const layer: Layer.Layer<
           period: hit.period,
           count: hit.count,
         })
-        if (hit.kind === "garbled") {
-          ctx.recoveryText =
-            channel === "thinking"
-              ? "上一条回复的思考文本流检测到乱码，已中断。请用中文进行输出。"
-              : "上一条回复的正文文本流检测到乱码，已中断。请用中文进行输出。"
-          
-          ctx.recoveryLabel = channel === "thinking" ? "思考输出乱码" : "正文输出乱码"
-        } else {
-          ctx.recoveryText =
-            channel === "thinking"
-              ? "上一条回复的思考文本流末尾出现循环重复片段，已中断。禁止再次输出此重复片段，请继续下一步。"
-              : "上一条回复的正文文本流末尾出现循环重复片段，已中断。禁止再次输出此重复片段，请继续下一步。"
-          ctx.recoveryLabel = channel === "thinking" ? "思考输出重复" : "正文输出重复"
+        const source = channel === "thinking" ? "思考" : "正文"
+        const garbled = hit.kind === "garbled"
+        ctx.recoveryText = garbled
+          ? `上一条回复的${source}文本流检测到乱码，已中断。请用中文进行输出。`
+          : `上一条回复的${source}文本流末尾出现循环重复片段，已中断。禁止再次输出此重复片段，请继续下一步。`
+        ctx.recoveryLabel = `模型${source}输出${garbled ? "乱码" : "重复"}`
+        ctx.recoveryReason = garbled
+          ? `模型在${source}过程中频繁切换文字系统，输出乱码`
+          : `模型的${source}文本流出现异常重复模式`
+        ctx.recoveryEvidence = {
+          period: `末尾长度为 ${hit.period} 的相同片段连续出现 ${hit.count} 次。`,
+          line: `同一行内容在最近的输出中出现 ${hit.count} 次。`,
+          "char-split": `最近的输出中有 ${hit.count} 行只包含一个字符。`,
+          "ngram-density": `同一个 ${hit.period} 字符片段在最近的输出中出现 ${hit.count} 次。`,
+          "line-prefix": `最近的输出中有 ${hit.count} 行以同一个字符开头。`,
+          garbled: `检测到 ${hit.count} 个文本块在多种文字系统之间频繁切换。`,
+        }[hit.kind]
+        // 只展示正文样本；保留换行等控制字符的转义，避免样本被解析成 Markdown。
+        if (channel === "content") {
+          const label = {
+            period: "重复片段",
+            line: "重复行内容",
+            "char-split": "单字符行摘录",
+            "ngram-density": "高频片段",
+            "line-prefix": "行首字符",
+            garbled: "异常文本摘录",
+          }[hit.kind]
+          const chars = Array.from(hit.sample)
+          const limit = 120
+          const snippet = JSON.stringify(chars.slice(0, limit).join(""))
+          const fence = "`".repeat(1 + Math.max(0, ...(snippet.match(/`+/g) ?? []).map((run) => run.length)))
+          const suffix = chars.length > limit ? `…（已截取前 ${limit} 个字符）` : ""
+          ctx.recoveryEvidence += `\n- ${label}：${fence}${snippet}${fence}${suffix}`
         }
         ctx.needsRecovery = true
         ctx.abortStream = true
@@ -700,7 +728,16 @@ export const layer: Layer.Layer<
                   count: writeInvalid.length,
                 })
                 ctx.recoveryText = "write 工具调用的 JSON 参数解析失败，由于文件内容过长容易截断，导致 JSON 结构不完整。请将文件内容分批写入。"
-                ctx.recoveryLabel = "文件写入截断"
+                ctx.recoveryLabel = "模型输出超限截断"
+                // testagent_change start - recovery 折叠条展示触发原因及解析错误证据
+                ctx.recoveryReason = "模型输出长度达到最大 token 限制，写入内容被截断"
+                ctx.recoveryEvidence = `write 工具调用参数无法解析：${writeInvalid
+                  .map((part) => {
+                    const error = part.state.input.error
+                    return error.slice(0, 500)
+                  })
+                  .join("\n- ")}`
+                // testagent_change end
                 ctx.needsRecovery = true
               }
             }
@@ -716,7 +753,23 @@ export const layer: Layer.Layer<
                   ctx.recoveryText = isWriteOnly
                     ? "write 工具调用的 JSON 参数解析失败，由于文件内容过长容易截断，导致 JSON 结构不完整。请将文件内容分批写入。"
                     : `上一条回复因超出输出长度限制被截断，工具调用 JSON 结构不完整${toolNames.length > 0 ? `（涉及工具：${toolNames.join("、")}）` : ""}。请简化输出或分批处理。`
-                  ctx.recoveryLabel = isWriteOnly ? "文件写入截断" : "已达上下文限制"
+                  ctx.recoveryLabel = "模型输出超限截断"
+                  // testagent_change start - recovery 折叠条展示触发原因及解析错误证据
+                  if (isWriteOnly) {
+                    ctx.recoveryReason = "模型输出长度达到最大 token 限制，写入内容被截断"
+                    const error = invalid[0].state.input.error
+                    ctx.recoveryEvidence = `write 工具调用参数无法解析：${typeof error === "string" ? error.slice(0, 500) : "工具参数 JSON 不完整"}`
+                  } else {
+                    ctx.recoveryReason = "模型输出长度达到最大 token 限制被截断"
+                    ctx.recoveryEvidence = `检测到 ${invalid.length} 个无效工具调用：\n- ${invalid
+                      .map((part) => {
+                        const tool = part.state.input.tool
+                        const error = part.state.input.error
+                        return `${typeof tool === "string" ? tool : "unknown"}: ${typeof error === "string" ? error.slice(0, 500) : "工具参数 JSON 不完整"}`
+                      })
+                      .join("\n- ")}`
+                  }
+                  // testagent_change end
                   log.warn("检测到工具调用 JSON 截断（length），将自动注入用户消息续跑", {
                     sessionID: ctx.sessionID,
                     messageID: ctx.assistantMessage.id,
@@ -755,7 +808,23 @@ export const layer: Layer.Layer<
                       : long
                         ? "本轮输出的工具调用内容过长或生成中断导致 JSON 结构不完整。请简化输出或分批处理。"
                         : "本轮输出的工具调用 JSON 无法解析，可能是括号或引号未正确闭合。请检查格式后重试，如内容较长请分批处理。"
-                    ctx.recoveryLabel = isWriteLong ? "文件写入截断" : long ? "工具调用被截断" : "工具调用格式错误"
+                    ctx.recoveryLabel = "模型输出异常终止"
+                    // testagent_change start - recovery 折叠条展示触发原因及解析错误证据
+                    if (isWriteLong) {
+                      ctx.recoveryReason = "write 工具调用参数过长，JSON 解析失败，文件写入被截断"
+                      const error = parsed[0].state.input.error
+                      ctx.recoveryEvidence = `write 工具调用参数无法解析：${typeof error === "string" ? error.slice(0, 500) : "工具参数 JSON 不完整"}`
+                    } else {
+                      ctx.recoveryReason = long ? "工具调用参数过长或生成中断，导致 JSON 结构不完整" : "工具调用 JSON 格式无效，括号或引号未闭合"
+                      ctx.recoveryEvidence = `检测到 ${parsed.length} 个 JSON 解析失败的工具调用：\n- ${parsed
+                        .map((part) => {
+                          const tool = part.state.input.tool
+                          const error = part.state.input.error
+                          return `${typeof tool === "string" ? tool : "unknown"}: ${typeof error === "string" ? error.slice(0, 500) : "工具参数 JSON 不完整"}`
+                        })
+                        .join("\n- ")}`
+                    }
+                    // testagent_change end
                     log.warn("检测到工具调用 JSON 无法解析（stop），将自动注入用户消息续跑", {
                       sessionID: ctx.sessionID,
                       messageID: ctx.assistantMessage.id,
@@ -833,10 +902,16 @@ export const layer: Layer.Layer<
                     }),
                     1,
                   )
-                  ctx.recoveryText = trimmedText === ""
+                  const empty = trimmedText === ""
+                  const last = trimmedText.slice(-1)
+                  ctx.recoveryText = empty
                     ? "上一条回复内容为空，未输出任何内容就停止了。请直接继续执行任务，输出具体的分析或操作结果。"
-                    :`上一条回复在句子中间异常中断（末尾为"${trimmedText.slice(-1)}"），内容不完整。请从中断处继续，补全剩余内容，不要重复已有部分。`
-                  ctx.recoveryLabel = trimmedText === "" ? "回复为空" : "回复被截断"
+                    : `上一条回复在句子中间异常中断（末尾为"${last}"），内容不完整。请从中断处继续，补全剩余内容，不要重复已有部分。`
+                  ctx.recoveryLabel = empty ? "模型输出为空" : "模型输出被截断"
+                  ctx.recoveryReason = empty
+                    ? "模型未输出任何内容就中断"
+                    : "模型输出以非结束符号结尾，内容不完整"
+                  ctx.recoveryEvidence = empty ? "输出去除首尾空白后，正文长度为 0。" : `正文末尾符号为“${last}”，输出被截断。`
                   ctx.needsRecovery = true
                 }
               }
@@ -1320,6 +1395,14 @@ export const layer: Layer.Layer<
         get recoveryLabel() {
           return ctx.recoveryLabel
         },
+        // testagent_change start
+        get recoveryReason() {
+          return ctx.recoveryReason
+        },
+        get recoveryEvidence() {
+          return ctx.recoveryEvidence
+        },
+        // testagent_change end
         updateToolCall,
         completeToolCall,
         process,

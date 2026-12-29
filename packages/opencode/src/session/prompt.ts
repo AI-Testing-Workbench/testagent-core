@@ -1501,17 +1501,26 @@ NOTE: At any point in time through this workflow you should feel free to ask the
         let resume = 0
         // testagent_change start - 本轮 runLoop 的重复输出窗口；注入后续跑提示后清空，避免立刻再触发
         const dup = { seen: "", stamps: [] as string[] }
+        // 只统计单 tool_call 的轮次：多工具调用或纯文本轮不进指纹窗口（文本流重复由 processor 检测兜底）
         const stamp = (msg: MessageV2.WithParts): string => {
+          const tools = msg.parts.filter((p): p is MessageV2.ToolPart => p.type === "tool")
+          if (tools.length !== 1) return ""
           const text = msg.parts
             .filter((p): p is MessageV2.TextPart => p.type === "text")
             .map((p) => p.text.trim())
             .join("\n")
-          const tools = msg.parts
-            .filter((p): p is MessageV2.ToolPart => p.type === "tool")
-            .map((p) => `${p.tool}:${JSON.stringify(p.state.input)}`)
-            .join("|")
-          if (!text && !tools) return ""
-          return `text:[${text}]||tools:[${tools}]`
+          return `text:[${text}]||tools:[${tools[0].tool}:${JSON.stringify(tools[0].state.input)}]`
+        }
+        const snap = (msg: MessageV2.WithParts) => {
+          const tool = msg.parts.find((p): p is MessageV2.ToolPart => p.type === "tool")
+          return {
+            text: msg.parts
+              .filter((p): p is MessageV2.TextPart => p.type === "text")
+              .map((p) => p.text.trim())
+              .join("\n"),
+            tools: tool?.tool ?? "",
+            params: tool ? JSON.stringify(tool.state.input) : "",
+          }
         }
         // testagent_change end
         const session = yield* sessions.get(sessionID).pipe(Effect.orDie)
@@ -1628,6 +1637,23 @@ NOTE: At any point in time through this workflow you should feel free to ask the
             )
 
             dup.stamps = []
+            // testagent_change - 续跑折叠条三段展示：Reason（场景）/ Evidence（触发依据，分行版式）/ Action（注入的续跑提示）
+            const text =
+              kind === "consecutive"
+                ? "模型持续输出重复的内容及tool_call参数，已中断工具执行。请根据已有上下文信息再继续下一步。"
+                : "模型持续间隔输出重复的内容及tool_call参数，已中断工具执行。请根据已有上下文信息再继续下一步。"
+            // evidence 每项用 "- " 开头，Markdown 渲染为独立 bullet
+            const bullets = (s: { text: string; tools: string; params: string }) =>
+              `- 文本：${s.text || "（空）"}\n- 调用工具：${s.tools || "无"}\n- 工具参数：${s.params || "无"}`
+            // 命中时从消息流尾部重建指纹窗口，A/B 直接取对应 assistant 消息算快照，无需提前缓存；
+            // stamp 已限定单 tool_call 轮，tail 与插入侧的纳入规则天然一致
+            const tail = msgs
+              .filter((m) => m.info.role === "assistant" && !m.info.summary && stamp(m))
+              .slice(-6)
+            const evidence =
+              kind === "consecutive"
+                ? `模型连续 3 轮输出完全一致\n${bullets(snap(lastAssistantMsg))}`
+                : `模型最近 6 轮呈 ABABAB 交替间隔输出完全一致\n\n**情况A**\n${bullets(snap(tail[0] ?? lastAssistantMsg))}\n\n**情况B**\n${bullets(snap(tail[1] ?? lastAssistantMsg))}`
             const notice: MessageV2.User = {
               id: MessageID.ascending(),
               sessionID,
@@ -1644,11 +1670,13 @@ NOTE: At any point in time through this workflow you should feel free to ask the
               sessionID,
               type: "text",
               synthetic: true,
-              text:
-                kind === "consecutive"
-                  ? "模型持续输出重复的内容及tool_call参数，已中断工具执行。请总结已有信息再继续下一步。"
-                  : "模型持续间隔输出重复的内容及tool_call参数，已中断工具执行。请总结已有信息再继续下一步。",
-              metadata: { kind: "recovery", label: "陷入循环" },
+              text,
+              metadata: {
+                kind: "recovery",
+                label: "模型侧重复输出触发循环监测",
+                reason: kind === "consecutive" ? "模型侧持续输出重复内容触发死循环" : "模型侧持续间隔输出重复内容触发死循环",
+                evidence
+              },
             } satisfies MessageV2.TextPart)
             continue
           }
@@ -1960,7 +1988,14 @@ NOTE: At any point in time through this workflow you should feel free to ask the
                 type: "text",
                 synthetic: true,
                 text: handle.recoveryText!,
-                metadata: { kind: "recovery", label: handle.recoveryLabel },
+                metadata: {
+                  kind: "recovery",
+                  label: handle.recoveryLabel,
+                  // testagent_change start
+                  ...(handle.recoveryReason ? { reason: handle.recoveryReason } : {}),
+                  ...(handle.recoveryEvidence ? { evidence: handle.recoveryEvidence } : {}),
+                  // testagent_change end
+                },
               } satisfies MessageV2.TextPart)
 
               // 继续循环
