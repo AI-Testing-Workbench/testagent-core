@@ -64,8 +64,12 @@ export interface QuestionDecision {
   header?: string
   options?: { label: string; description?: string }[]
   outcome: "answered" | "unanswered"
+  /** 答案从哪来（question-core 统一填写；交互版历史数据可能缺席） */
+  resolution?: Resolution
   /** 命中条目的答案 */
   answer?: string
+  /** 最终采用的答案数组（多选题多项）；answer 是它的拼接展示 */
+  labels?: string[]
   /** 命中条目的依据 */
   basis?: string
   /** 命中条目的编号 */
@@ -75,6 +79,9 @@ export interface QuestionDecision {
   /** 候选条目总数 */
   candidateCount?: number
 }
+
+/** 答案来源标签 —— 决策契约的一部分，所有触发面共用 */
+export type Resolution = "user" | "timeout" | "yolo" | "policy" | "source" | "default"
 
 /** 判定用的模型标识 */
 export interface AnswerModel {

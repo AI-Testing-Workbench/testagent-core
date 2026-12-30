@@ -23,6 +23,7 @@ import { Auth } from "@/auth"
 import { EffectBridge } from "@/effect/bridge"
 // testagent_change start - YOLO 模式状态
 import { Yolo } from "@/testagent/yolo"
+import * as Alias from "@/testagent/question-alias" // testagent_change - yolo-question 可见性与 question 别名
 // testagent_change end
 import * as Option from "effect/Option"
 import * as OtelTracer from "@effect/opentelemetry/Tracer"
@@ -167,15 +168,17 @@ const live: Layer.Layer<
               ...input.messages,
             ]
 
-      const tools = resolveTools(input)
       // testagent_change start - YOLO 模式（全局开关）：question 工具对模型不可用（与 cline yolo 一致）。
       // 模型若仍臆造 question 调用，AI SDK 会抛 NoSuchToolError 并转为流内 tool-error 事件，
       // 由 processor 的 failToolCall 把 "Unknown tool" 错误结果回灌给模型自主决策。
+      // 隐藏必须在别名判定之前做：别名后 yolo-question 以 question 之名存在，
+      // 先别名再删会把唯一的提问工具一起删掉；Yolo 下 yolo-question 以本名保留可见。
       if (Yolo.isEnabled()) {
-        delete tools.question
+        delete input.tools.question
         l.info("yolo: question tool hidden")
       }
       // testagent_change end
+      const tools = resolveTools(input, cfg.tools)
       const activeTools = Object.keys(tools).filter((x) => x !== "invalid") // testagent_change
 
       const params = yield* plugin.trigger(
@@ -465,12 +468,17 @@ export const defaultLayer = Layer.suspend(() =>
   ),
 )
 
-function resolveTools(input: Pick<StreamInput, "tools" | "agent" | "permission" | "user">) {
-  const disabled = Permission.disabled(
-    Object.keys(input.tools),
-    Permission.merge(input.agent.permission, input.permission ?? []),
-  )
-  return Record.filter(input.tools, (_, k) => input.user.tools?.[k] !== false && !disabled.has(k))
+function resolveTools(input: Pick<StreamInput, "tools" | "agent" | "permission" | "user">, toggles?: Record<string, boolean>) {
+  const ruleset = Permission.merge(input.agent.permission, input.permission ?? [])
+  const disabled = Permission.disabled(Object.keys(input.tools), ruleset)
+  // testagent_change start - yolo-question 默认关闭（用户设置里显式开启才对模型可见：Tool Toggles
+  // 的 config.tools 或权限规则里的显式条目）；question 被用户关闭且 yolo-question 开启时，
+  // 以 question 之名别名提供 —— skill 里「调用 question 工具」零改动
+  return Alias.alias(Record.filter(input.tools, (_, k) => input.user.tools?.[k] !== false && !disabled.has(k)), {
+    yolo: Alias.state(toggles, ruleset, "yolo-question"),
+    question: Alias.state(toggles, ruleset, "question"),
+  })
+  // testagent_change end
 }
 
 // Check if messages contain any tool-call content

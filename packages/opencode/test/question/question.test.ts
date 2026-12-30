@@ -139,7 +139,8 @@ it.instance(
         answers: [["Option 1"]],
       })
 
-      expect(yield* Fiber.join(fiber)).toEqual([["Option 1"]])
+      // testagent_change - ask 返回值含答案来源：answers + resolution
+      expect(yield* Fiber.join(fiber)).toEqual({ answers: [["Option 1"]], resolution: "user" })
     }),
   { git: true },
 )
@@ -288,7 +289,8 @@ it.instance(
         answers: [["Build"], ["Dev"]],
       })
 
-      expect(yield* Fiber.join(fiber)).toEqual([["Build"], ["Dev"]])
+      // testagent_change - ask 返回值含答案来源：answers + resolution
+      expect(yield* Fiber.join(fiber)).toEqual({ answers: [["Build"], ["Dev"]], resolution: "user" })
     }),
   { git: true },
 )

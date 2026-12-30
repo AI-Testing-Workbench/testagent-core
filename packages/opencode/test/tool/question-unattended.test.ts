@@ -1,11 +1,11 @@
 // testagent_change - new file
 import { describe, it, expect } from "bun:test"
-import { buildAnswers, resolveJudgementModel } from "../../src/tool/question-unattended"
+import { buildAnswers, resolveJudgementModel } from "../../src/testagent/question-core"
 import { ProviderID, ModelID } from "../../src/provider/schema"
 import type { AnswerPolicy } from "../../src/testagent/question-policy"
 import type { QuestionDecision } from "../../src/testagent/question-answerer"
 
-describe("tool.question-unattended.resolveJudgementModel", () => {
+describe("testagent.question-core.resolveJudgementModel", () => {
   const sessionModel = { providerID: ProviderID.openai, id: ModelID.make("gpt-5.2") }
 
   it("策略显式指定 answerModel 时优先", () => {
@@ -39,7 +39,7 @@ describe("tool.question-unattended.resolveJudgementModel", () => {
   })
 })
 
-describe("tool.question-unattended.buildAnswers", () => {
+describe("testagent.question-core.buildAnswers", () => {
   it("命中题填 [answer]，未命中题填空数组，与上游渲染器逐题对齐", () => {
     const decisions: QuestionDecision[] = [
       { question: "Q1", outcome: "answered", answer: "snake_case", candidateCount: 3 },
