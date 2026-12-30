@@ -60,6 +60,10 @@ describe("repeat-guard", () => {
       expect(hit?.count).toBeGreaterThanOrEqual(8)
     })
 
+    test("reports one complete cycle for a long repeated paragraph", () => {
+      const sample = "开头" + "一".repeat(600) + "结尾"
+      expect(RepeatGuard.detect(sample.repeat(2))).toMatchObject({ kind: "period", count: 2, sample })
+    })
     test("whitespace-only cycle not detected", () => {
       // A period that is all spaces should not trigger
       const text = "   ".repeat(50)
@@ -275,7 +279,8 @@ describe("repeat-guard", () => {
       const hit = RepeatGuard.detect(lines.join("\n"))
       expect(hit).toBeDefined()
       expect(hit?.kind).toBe("line")
-      expect(hit?.count).toBeGreaterThanOrEqual(10)
+      expect(hit?.sample).toBe(fixed)
+      expect(hit?.count).toBe(13)
     })
 
     test("truly varied lines no hit", () => {

@@ -108,6 +108,8 @@ export function patch(input: { sessionID: string; elapsed: number; files: number
  *   session.snapshot.total.duration   track + patch 总耗时
  *   session.snapshot.max.duration     单次最大耗时
  *   session.snapshot.failed           staging 失败次数
+ *
+ * testagent_change - 指标带 sessionID 供聚合展示；会话级明细另附一条摘要日志（见下方 logInfo）。
  */
 export function report(sessionID: string): Effect.Effect<void> {
   if (!ENABLED) return Effect.void
@@ -116,9 +118,9 @@ export function report(sessionID: string): Effect.Effect<void> {
   // 上报后立即释放，避免长跑进程内存泄漏
   stats.delete(sessionID)
 
-  const attr = { sessionID }
   const total = (entry.trackMs + entry.patchMs) / 1000
   const max = Math.max(entry.maxTrackMs, entry.maxPatchMs) / 1000
+  const attr = { sessionID }
 
   return Effect.all(
     [
@@ -131,6 +133,19 @@ export function report(sessionID: string): Effect.Effect<void> {
       Metric.update(Metric.withAttributes(snapshotTotalDuration, attr), total),
       Metric.update(Metric.withAttributes(snapshotMaxDuration, attr), max),
       Metric.update(Metric.withAttributes(snapshotFailed, attr), entry.failed),
+      // testagent_change - 会话级明细走单条日志，可按 session.id 检索
+      Effect.logInfo("session snapshot summary", {
+        "session.id": sessionID,
+        "snapshot.enabled": entry.enabled,
+        "snapshot.vcs": entry.vcs,
+        "snapshot.track.count": entry.trackCount,
+        "snapshot.track.duration": entry.trackMs / 1000,
+        "snapshot.patch.count": entry.patchCount,
+        "snapshot.patch.duration": entry.patchMs / 1000,
+        "snapshot.total.duration": total,
+        "snapshot.max.duration": max,
+        "snapshot.failed": entry.failed,
+      }),
     ],
     { discard: true },
   )

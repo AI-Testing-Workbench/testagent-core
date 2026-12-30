@@ -8,6 +8,7 @@ import { SessionStatus, type IdleReason } from "./status"
 import { sessionTotalDuration, sessionWaitDuration, sessionActualDuration } from "@opencode-ai/core/effect/observability"
 import { getPermissionWaitTotal } from "../cli/cmd/run/stream.transport"
 import * as Log from "@opencode-ai/core/util/log"
+import * as SessionSummaryLog from "@/testagent/session-summary" // testagent_change - 会话摘要日志
 
 const log = Log.create({ service: "run-state" })
 
@@ -75,12 +76,14 @@ export const layer = Layer.effect(
               Metric.withAttributes(sessionTotalDuration, {
                 sessionID,
               }),
-             elapsed / 1000
+              elapsed / 1000,
             )
             // compute wait time from session messages (safe: catch if db not ready)
             let waitTime = 0
+            let messages: MessageV2.WithParts[] = []
             try {
               const msgs = MessageV2.page({ sessionID, limit: 500 })
+              messages = msgs.items
               let perm = 0
               for (const m of msgs.items) {
                 if (m.info.role !== "assistant") continue
@@ -100,14 +103,16 @@ export const layer = Layer.effect(
             }
             waitTime /= 1000
             const actualTime = Math.max(0, elapsed / 1000 - waitTime)
-            yield* Metric.update(
-              Metric.withAttributes(sessionWaitDuration, { sessionID }),
-              waitTime,
-            )
-            yield* Metric.update(
-              Metric.withAttributes(sessionActualDuration, { sessionID }),
-              actualTime,
-            )
+            // testagent_change - 指标带 sessionID 供聚合展示；会话明细另见摘要日志
+            yield* Metric.update(Metric.withAttributes(sessionWaitDuration, { sessionID }), waitTime)
+            yield* Metric.update(Metric.withAttributes(sessionActualDuration, { sessionID }), actualTime)
+            // testagent_change - session 维度明细汇总成一条日志，可按 sessionID 检索
+            yield* SessionSummaryLog.report({
+              sessionID,
+              reason,
+              duration: { total: elapsed / 1000, wait: waitTime, actual: actualTime },
+              messages,
+            })
           }
           // testagent_change end
           yield* status.set(sessionID, { type: "idle", reason })
