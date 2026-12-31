@@ -1,4 +1,5 @@
 import type { Config, Plugin } from "@opencode-ai/plugin"
+import { Log } from "@opencode-ai/core/util/log"
 import { z } from "zod"
 import {
   accountUsage,
@@ -47,6 +48,13 @@ const GOAL_SYSTEM_MARKER = "TestAgent goal mode"
 const GOAL_TOOL_IDS = ["get_goal", "create_goal", "set_goal", "update_goal", "update_goal_status", "clear_goal"]
 const activeContinuations = new Set<string>()
 const commandSessions = new Set<string>()
+const log = Log.create({ service: "testagent-goal" })
+
+// Background hooks must not block chat. Explicit goal tools still report storage errors.
+function unavailable(error: unknown) {
+  log.warn("Goal state unavailable", { error })
+  return null
+}
 
 function goalCommandTemplate(commandName: string) {
   return `TestAgent goal mode command "/${commandName}" was invoked.
@@ -297,8 +305,8 @@ export const GoalPlugin: Plugin = async ({ client }, options?: Options) => {
           ? input.sessionID
           : output.messages.find((message) => typeof message.info.sessionID === "string")?.info.sessionID
       if (!sessionID) return
-      await accountUsage(sessionID, tokensFromMessages(output.messages))
-      const goal = await getGoal(sessionID)
+      const goal = await getGoal(sessionID).catch(unavailable)
+      if (goal) await accountUsage(sessionID, tokensFromMessages(output.messages)).catch(unavailable)
       const enabled = commandSessions.delete(sessionID) || goal?.status === "active"
       if (enabled) return
       const message = output.messages.findLast((message) => message.info.role === "user")
@@ -306,10 +314,10 @@ export const GoalPlugin: Plugin = async ({ client }, options?: Options) => {
     },
     async "experimental.chat.system.transform"(input, output) {
       if (typeof input.sessionID !== "string") return
-      mergeSystemReminder(output, systemReminder(await getGoal(input.sessionID)))
+      mergeSystemReminder(output, systemReminder(await getGoal(input.sessionID).catch(unavailable)))
     },
     async "experimental.session.compacting"(input, output) {
-      const goal = await getGoal(input.sessionID)
+      const goal = await getGoal(input.sessionID).catch(unavailable)
       if (!goal) return
       output.context.push(compactionContext(goal))
     },
@@ -320,12 +328,14 @@ export const GoalPlugin: Plugin = async ({ client }, options?: Options) => {
       if (activeContinuations.has(sessionID)) return
       activeContinuations.add(sessionID)
       try {
-        const goal = await reserveContinuation(sessionID, maxAutoTurns, minInterval)
+        const current = await getGoal(sessionID).catch(unavailable)
+        if (current?.status !== "active") return
+        const goal = await reserveContinuation(sessionID, maxAutoTurns, minInterval).catch(unavailable)
         if (!goal) return
         await sendContinuation(client, sessionID, continuationPrompt(goal))
-        await recordContinuationResult(sessionID, "success", maxPromptFailures)
+        await recordContinuationResult(sessionID, "success", maxPromptFailures).catch(unavailable)
       } catch (error) {
-        await recordContinuationResult(sessionID, "failure", maxPromptFailures)
+        await recordContinuationResult(sessionID, "failure", maxPromptFailures).catch(unavailable)
         await client.app?.log?.({
           body: {
             service: "testagent-goal-plugin",
