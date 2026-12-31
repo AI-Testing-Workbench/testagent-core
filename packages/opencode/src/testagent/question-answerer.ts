@@ -21,6 +21,7 @@ import { mergeDeep } from "remeda"
 import { Effect } from "effect"
 
 import { Provider } from "@/provider/provider"
+import { LlmHeaders } from "@/provider/llm-headers"
 import type { ModelID, ProviderID } from "@/provider/schema"
 import * as ProviderTransform from "@/provider/transform"
 import * as Log from "@opencode-ai/core/util/log"
@@ -63,8 +64,12 @@ export interface QuestionDecision {
   header?: string
   options?: { label: string; description?: string }[]
   outcome: "answered" | "unanswered"
+  /** 答案从哪来（question-core 统一填写；交互版历史数据可能缺席） */
+  resolution?: Resolution
   /** 命中条目的答案 */
   answer?: string
+  /** 最终采用的答案数组（多选题多项）；answer 是它的拼接展示 */
+  labels?: string[]
   /** 命中条目的依据 */
   basis?: string
   /** 命中条目的编号 */
@@ -74,6 +79,9 @@ export interface QuestionDecision {
   /** 候选条目总数 */
   candidateCount?: number
 }
+
+/** 答案来源标签 —— 决策契约的一部分，所有触发面共用 */
+export type Resolution = "user" | "timeout" | "yolo" | "policy" | "source" | "default"
 
 /** 判定用的模型标识 */
 export interface AnswerModel {
@@ -227,6 +235,8 @@ export async function judgeOnce(input: {
   candidates: AnswerCandidate[]
   questions: AnswerQuestion[]
   model?: AnswerModel
+  /** 触发本次判定的会话 id；用于出站头的 x-session-affinity / x-opencode-session */
+  sessionID?: string
 }): Promise<string> {
   // 动态导入 AppRuntime，避免静态循环依赖：app-runtime → prompt → registry →
   // question-unattended → question-answerer → app-runtime
@@ -238,6 +248,9 @@ export async function judgeOnce(input: {
       const target = input.model ?? { providerID: fallback.providerID, modelID: fallback.modelID }
       const model = yield* provider.getModel(target.providerID, target.modelID)
       const language = yield* provider.getLanguage(model)
+      // 与主会话 LLM 调用（session/llm.ts）同一形态的出站头：网关侧 UA/必带头策略
+      // 对判定请求生效时，缺头会被拦成 403。sessionID 缺省（探针脚本）时退化为裸头。
+      const headers = yield* LlmHeaders.build({ model, sessionID: input.sessionID, modelHeaders: model.headers })
 
       const result = yield* Effect.promise(() =>
         generateText({
@@ -249,6 +262,7 @@ export async function judgeOnce(input: {
           ),
           maxRetries: 3,
           system: SYSTEM_PROMPT,
+          headers,
           messages: [{ role: "user" as const, content: buildUserPrompt(input.candidates, input.questions) }],
         }),
       )
@@ -267,6 +281,8 @@ export async function selectAnswer(input: {
   candidates: AnswerCandidate[]
   questions: AnswerQuestion[]
   model?: AnswerModel
+  /** 触发本次判定的会话 id；透传给 judgeOnce 用于出站头 */
+  sessionID?: string
 }): Promise<AnswerVerdict[]> {
   if (input.candidates.length === 0) {
     log.info("no candidate entries", { questions: input.questions.length })

@@ -35,6 +35,12 @@ export interface AnswerPolicy {
   entries?: AnswerEntry[]
   /** 判定用的模型，缺省用当前会话模型 */
   answerModel?: { providerID: ProviderID; modelID: ModelID }
+  /** 会话级声明默认：provider 未命中时按此作答（不设则软失败，与调用级 ask.defaults 同语义） */
+  defaults?: string[]
+  /** 会话级判定预算（秒）：约束 provider 的检索/判定耗时 */
+  timeout?: number
+  /** 会话级命名知识源（须预先注册；与调用级 ask.source 同语义） */
+  source?: string
 }
 
 const policies = new Map<string, AnswerPolicy>()
@@ -53,6 +59,19 @@ export function get(sessionID: string): AnswerPolicy | undefined {
 /** 清掉某个会话的应答策略（阶段结束或流程收尾时调用） */
 export function clear(sessionID: string): void {
   if (policies.delete(sessionID)) log.info("question policy cleared", { sessionID })
+}
+
+/**
+ * 子会话继承父会话的应答策略（非消费式复制：父条目保留，继续服务父会话后续步）。
+ * 无策略时 no-op，返回 false；有策略时复制（共享引用——条目内容在阶段内不变，
+ * 读方无人改写条目对象，共享无副作用）。
+ */
+export function inherit(parentID: string, childID: string): boolean {
+  const policy = policies.get(parentID)
+  if (!policy) return false
+  policies.set(childID, policy)
+  log.info("question policy inherited", { parentID, childID, entries: policy.entries?.length ?? 0 })
+  return true
 }
 
 /** 清空全部（进程退出钩子等场景使用） */

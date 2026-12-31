@@ -9,6 +9,9 @@ import { withStatics } from "@/util/schema"
 // testagent_change start - YOLO 模式状态（进程级纯模块，无 Effect 上下文依赖）
 import { Yolo } from "@/testagent/yolo"
 // testagent_change end
+// testagent_change start - 声明式默认选择（超时到期 / Yolo 短路共用）
+import { pick } from "@/testagent/question-pick"
+// testagent_change end
 import { QuestionID } from "./schema"
 
 const log = Log.create({ service: "question" })
@@ -109,9 +112,15 @@ export class RejectedError extends Schema.TaggedErrorClass<RejectedError>()("Que
   }
 }
 
+// testagent_change start - ask 返回携带答案来源；Deferred 与返回值同形 —— wake/超时写回的
+// 结果与用户答复走同一个 Deferred，raceFirst 谁赢都返回写入方的完整结果（answers+resolution）
+type AskOut = { answers: ReadonlyArray<Answer>; resolution: "user" | "timeout" | "yolo" }
+// testagent_change end
+
 interface PendingEntry {
   info: Request
-  deferred: Deferred.Deferred<ReadonlyArray<Answer>, RejectedError>
+  // testagent_change - Deferred 值类型随 AskOut 扩展
+  deferred: Deferred.Deferred<AskOut, RejectedError>
 }
 
 interface State {
@@ -126,7 +135,18 @@ export interface Interface {
     questions: ReadonlyArray<Info>
     tool?: Tool
     userMessageID?: MessageID
-  }) => Effect.Effect<ReadonlyArray<Answer>, RejectedError>
+    // testagent_change start - yolo-question：声明默认与超时（均为可选，缺省时行为与原版逐字一致）
+    /** 每题超时/短路的默认选项 label（缺省取首选项，见 testagent/question-pick） */
+    defaults?: ReadonlyArray<string>
+    /** 等待毫秒数；0 = 立即按默认作答（不发布 Asked、不挂起） */
+    timeoutMs?: number
+    // testagent_change end
+  }) => Effect.Effect<
+    // testagent_change start - 返回携带答案来源（user=用户答复；timeout=到期默认；yolo=全局短路）
+    { answers: ReadonlyArray<Answer>; resolution: "user" | "timeout" | "yolo" },
+    RejectedError
+    // testagent_change end
+  >
   readonly reply: (input: { requestID: QuestionID; answers: ReadonlyArray<Answer> }) => Effect.Effect<void>
   readonly reject: (requestID: QuestionID) => Effect.Effect<void>
   readonly list: () => Effect.Effect<ReadonlyArray<Request>>
@@ -162,21 +182,33 @@ export const layer = Layer.effect(
       questions: ReadonlyArray<Info>
       tool?: Tool
       userMessageID?: MessageID
+      // testagent_change start - yolo-question：声明默认与超时（可选，缺省时行为与原版逐字一致）
+      defaults?: ReadonlyArray<string>
+      timeoutMs?: number
+      // testagent_change end
     }) {
-      // testagent_change start - YOLO 模式（全局开关）：用户不在场，新问题直接按第一个选项自动答复
+      // testagent_change start - YOLO 模式（全局开关）：用户不在场，新问题直接自动答复
       // （与 cline yolo 的 question 处理一致；工具列表过滤是第一道，这里是兜底，
-      // 覆盖模型臆造调用时工具仍存在的路径，如子 agent / plugin 注入的工具）
+      // 覆盖模型臆造调用时工具仍存在的路径，如子 agent / plugin 注入的工具；
+      // 2026-12 起尊重声明默认 —— pick = defaults[i] ?? 首选项）
       if (Yolo.isEnabled()) {
-        const answers = input.questions.map((q) => (q.options.length > 0 ? [q.options[0].label] : []))
+        const answers = input.questions.map((q, i) => pick(q, i, input.defaults))
         log.info("yolo auto-answered", { sessionID: input.sessionID, count: input.questions.length })
-        return answers
+        return { answers, resolution: "yolo" as const }
+      }
+      // testagent_change end
+      // testagent_change start - 超时 0：立即按默认作答（等价单题 Yolo，不发布 Asked、不挂起）
+      if (input.timeoutMs === 0) {
+        const answers = input.questions.map((q, i) => pick(q, i, input.defaults))
+        log.info("timeout immediate", { sessionID: input.sessionID, count: input.questions.length })
+        return { answers, resolution: "timeout" as const }
       }
       // testagent_change end
       const pending = (yield* InstanceState.get(state)).pending
       const id = QuestionID.ascending()
       log.info("asking", { id, questions: input.questions.length })
 
-      const deferred = yield* Deferred.make<ReadonlyArray<Answer>, RejectedError>()
+      const deferred = yield* Deferred.make<AskOut, RejectedError>()
       const info = Schema.decodeUnknownSync(Request)({
         id,
         sessionID: input.sessionID,
@@ -187,22 +219,38 @@ export const layer = Layer.effect(
       pending.set(id, { info, deferred })
       yield* bus.publish(Event.Asked, info)
 
-      // testagent_change start - YOLO 开启时唤醒存量挂起：与"新问题"一致，按第一个选项自动答复
+      // testagent_change start - 三路 race：settled 读 Deferred（wake/超时/用户答复写入同一形状的结果，
+      // 先完成的写入方即真值来源，raceFirst 谁先赢都返回写入方的 resolution）
       const wake = Yolo.onEnabled().pipe(
         Effect.flatMap(() =>
           Effect.gen(function* () {
             if (!pending.has(id)) return yield* Deferred.await(deferred)
-            const answers = input.questions.map((q) => (q.options.length > 0 ? [q.options[0].label] : []))
+            const out = { answers: input.questions.map((q, i) => pick(q, i, input.defaults)), resolution: "yolo" as const }
             pending.delete(id)
-            yield* Deferred.succeed(deferred, answers)
-            yield* bus.publish(Event.Replied, { sessionID: info.sessionID, requestID: id, answers })
-            return answers
+            yield* Deferred.succeed(deferred, out)
+            yield* bus.publish(Event.Replied, { sessionID: info.sessionID, requestID: id, answers: out.answers })
+            return out
           }),
         ),
       )
+      const expire =
+        input.timeoutMs !== undefined && input.timeoutMs > 0
+          ? Effect.sleep(input.timeoutMs).pipe(
+              Effect.flatMap(() =>
+                Effect.gen(function* () {
+                  if (!pending.has(id)) return yield* Deferred.await(deferred)
+                  const out = { answers: input.questions.map((q, i) => pick(q, i, input.defaults)), resolution: "timeout" as const }
+                  pending.delete(id)
+                  yield* Deferred.succeed(deferred, out)
+                  yield* bus.publish(Event.Replied, { sessionID: info.sessionID, requestID: id, answers: out.answers })
+                  return out
+                }),
+              ),
+            )
+          : Effect.never
       // testagent_change end
       return yield* Effect.ensuring(
-        Effect.raceFirst(Deferred.await(deferred), wake),
+        Effect.raceFirst(Deferred.await(deferred), Effect.race(wake, expire)),
         Effect.sync(() => {
           pending.delete(id)
         }),
@@ -226,7 +274,8 @@ export const layer = Layer.effect(
         requestID: existing.info.id,
         answers: input.answers.map((a) => [...a]),
       })
-      yield* Deferred.succeed(existing.deferred, input.answers)
+      // testagent_change - Deferred 值携带答案来源；用户经 reply 路径答复
+      yield* Deferred.succeed(existing.deferred, { answers: input.answers, resolution: "user" as const })
     })
 
     const reject = Effect.fn("Question.reject")(function* (requestID: QuestionID) {

@@ -89,7 +89,7 @@ export const layer = Layer.effect(
                 if (m.info.role !== "assistant") continue
                 perm += m.info.time.permissionWait ?? 0
                 for (const p of m.parts) {
-                  if (p.type === "tool" && (p.tool === "question" || p.tool === "invalid")) {
+                  if (p.type === "tool" && (p.tool === "question" || p.tool === "yolo-question" || p.tool === "invalid")) { // testagent_change - yolo-question 等待模式同样计入提问等待时长
                     if (p.state.status === "completed" && "time" in p.state && p.state.time?.start && p.state.time?.end) {
                       waitTime += p.state.time.end - p.state.time.start
                     }

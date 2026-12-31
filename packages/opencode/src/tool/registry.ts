@@ -2,6 +2,7 @@ import { PlanExitTool } from "./plan"
 import { Session } from "@/session/session"
 import { QuestionTool } from "./question"
 import { QuestionUnattendedTool } from "./question-unattended" // testagent_change
+import { YoloQuestionTool } from "./yolo-question" // testagent_change
 import { ShellTool } from "./shell"
 import { EditTool } from "./edit"
 import { GlobTool } from "./glob"
@@ -128,6 +129,7 @@ export const layer: Layer.Layer<
     const questionUnattended = yield* QuestionUnattendedTool
     const questionUnattendedDef = yield* Tool.init(questionUnattended)
     // testagent_change end
+    const yoloQuestion = yield* YoloQuestionTool // testagent_change
     const todo = yield* TodoWriteTool
     const lsptool = yield* LspTool
     const plan = yield* PlanExitTool
@@ -266,6 +268,7 @@ export const layer: Layer.Layer<
           skill: Tool.init(skilltool),
           patch: Tool.init(patchtool),
           question: Tool.init(question),
+          yolo_question: Tool.init(yoloQuestion), // testagent_change
           lsp: Tool.init(lsptool),
           plan: Tool.init(plan),
           sandbox: Tool.init(sandbox), // testagent_change
@@ -277,7 +280,7 @@ export const layer: Layer.Layer<
           custom,
           builtin: [
             tool.invalid,
-            ...(questionEnabled ? [tool.question] : []),
+            ...(questionEnabled ? [tool.question, tool.yolo_question] : []), // testagent_change - yolo-question 随 question 同门禁注册（对模型可见性由 llm.resolveTools 的默认关闭规则控制）
             tool.shell,
             tool.read,
             tool.glob,

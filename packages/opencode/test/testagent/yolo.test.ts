@@ -120,21 +120,23 @@ describe("yolo question", () => {
   test("YOLO 开启时新问题自动按第一个选项答复", async () => {
     await withInstance(async () => {
       Yolo.set(true)
-      const answers = await Effect.runPromise(
+      const res = await Effect.runPromise(
         askQuestion([
           { label: "方案A", description: "a" },
           { label: "方案B", description: "b" },
         ]),
       )
-      expect(answers).toEqual([["方案A"]])
+      expect(res.answers).toEqual([["方案A"]])
+      expect(res.resolution).toBe("yolo")
     })
   })
 
   test("YOLO 开启时无选项问题返回空答案", async () => {
     await withInstance(async () => {
       Yolo.set(true)
-      const answers = await Effect.runPromise(askQuestion([]))
-      expect(answers).toEqual([[]])
+      const res = await Effect.runPromise(askQuestion([]))
+      expect(res.answers).toEqual([[]])
+      expect(res.resolution).toBe("yolo")
     })
   })
 })
@@ -197,11 +199,13 @@ describe("yolo existing pending wake (存量挂起唤醒)", () => {
             yield* Effect.sleep("150 millis")
             Yolo.set(true)
             const done = yield* Effect.timeout(Fiber.await(fiber), "3 seconds")
-            return done && Exit.isSuccess(done) ? done.value : null
+            if (!done || !Exit.isSuccess(done)) throw new Error("fiber did not complete")
+            return done.value
           }),
         ).pipe(Effect.provide(Question.defaultLayer)),
       )
-      expect(answers).toEqual([["方案A"]])
+      expect(answers.answers).toEqual([["方案A"]])
+      expect(answers.resolution).toBe("yolo")
     })
   })
 

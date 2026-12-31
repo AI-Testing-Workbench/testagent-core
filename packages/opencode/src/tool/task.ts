@@ -9,6 +9,7 @@ import { IdleReason } from "@/session/status"
 import { Config } from "@/config/config"
 import { Permission } from "@/permission"
 import { consumeStopped } from "@/testagent/cancel" // testagent_change - 用户手动停止 subagent 时回传明确结果
+import { QuestionPolicy } from "@/testagent/question-policy" // testagent_change - 子会话继承无人值守 question 应答策略
 import { Effect, Exit, Metric, Schema } from "effect"
 import { EffectBridge } from "@/effect/bridge"
 import { taskCall, taskUnknownAgentType } from "@opencode-ai/core/effect/observability" // testagent_change
@@ -59,6 +60,34 @@ function resolveSubagentModel(
   const variant = override ?? cfg.subagent_variant ?? undefined
 
   return variant ? { ...base, variant } : base
+}
+// testagent_change end
+
+// testagent_change start - 子会话 override 继承回退：subtask part 路径经 extra.override 显式下发；
+// 主模型自发调 task 时 extra 无该字段 → 回退读父会话 override 条目（只读不清除），
+// 仅继承 permission（不带 prompt/数值，避免父级人格串到模型自选的子代理上）
+/** agent override 条目形状（与 Agent.setSessionOverride payload 一致） */
+export type TaskOverrideEntry = {
+  prompt?: string
+  permission?: Permission.Ruleset
+  temperature?: number
+  topP?: number
+  steps?: number
+}
+
+/**
+ * 子会话继承的 override 条目解析（纯函数，供单测）：
+ * extraOverride 优先；缺失时取父条目 permission-only；均无 → undefined（子会话维持基线权限）。
+ */
+export function resolveTaskOverride(
+  extraOverride: TaskOverrideEntry | undefined,
+  parentEntry: TaskOverrideEntry | undefined,
+): TaskOverrideEntry | undefined {
+  if (extraOverride) return extraOverride
+  if (parentEntry?.permission && parentEntry.permission.length > 0) {
+    return { permission: parentEntry.permission }
+  }
+  return undefined
 }
 // testagent_change end
 
@@ -139,9 +168,18 @@ export const TaskTool = Tool.define(
         }))
 
       // testagent_change start - apply per-stage subagent override to child session
-      const override = (ctx.extra?.override as
-        | { prompt?: string; permission?: Permission.Ruleset; temperature?: number; topP?: number; steps?: number }
-        | undefined)
+      // subtask part 路径经 extra.override 显式下发；主模型自发调 task 时 extra 无该字段，
+      // 回退读父会话 override 条目（只读不清除），只继承 permission。
+      let override = resolveTaskOverride(
+        ctx.extra?.override as
+          | { prompt?: string; permission?: Permission.Ruleset; temperature?: number; topP?: number; steps?: number }
+          | undefined,
+        undefined,
+      )
+      if (!override) {
+        // 仅在 extra 未显式下发时读父条目（避免设计内路径的多余 Map 读）
+        override = resolveTaskOverride(undefined, yield* agent.getSessionOverride(ctx.sessionID))
+      }
       if (override) {
         if (override.permission && override.permission.length > 0) {
           // 追加覆盖：基准权限 + override 规则在末尾（findLast 后到者优先）
@@ -161,6 +199,15 @@ export const TaskTool = Tool.define(
           steps: override.steps,
         })
       }
+      // testagent_change end
+
+      // testagent_change start - 子会话继承 question 应答策略：父会话（无人值守阶段主会话）已下发
+      // 策略时，子会话同样用自动应答版 question 工具，否则无人值守下子代理调 question 挂起等人。
+      // 非消费式复制（父条目要继续服务父会话后续步）；空条目也继承——空候选集走"未命中"
+      // 分支不挂起，子会话不会比父会话更差。父会话无策略（有值守）时 no-op。
+      // 子会话条目不做结束清理：子会话可能被 task_id resume 复用（应继续自动应答），
+      // 且 testflow 不掌握全部子会话 ID，残留仅为服务端内存数据（无功能影响）。
+      QuestionPolicy.inherit(ctx.sessionID, nextSession.id)
       // testagent_change end
 
       const msg = yield* Effect.sync(() => MessageV2.get({ sessionID: ctx.sessionID, messageID: ctx.messageID }))

@@ -5,21 +5,16 @@
  * 与交互版共用工具名 "question"，按会话替换实现（见 tool/registry.ts 的 unattended
  * 分支）。工具名不变，skill 里「调用 question 工具」的契约不破。
  *
- * 与交互版的差异：
- * - 不发布 Event.Asked，不挂起等待 —— 无人应答
- * - 答案来自应答提供方（testagent/question-answerer），依据取自会话的应答策略
- * - 返回的 metadata 带 autoAnswered 与 decisions，界面据此渲染卡片，流程侧据此留痕
- *
- * 本实现自包含，不复用交互版的 Question.ask —— 后者的返回只有选中的 label，
- * 拿不到依据与理由，而这两项是决策留痕与界面渲染都需要的。
+ * execute 只是应答内核（testagent/question-core）的薄适配：策略会话永不等待，
+ * 答案与依据来自 provider；输出 / metadata / 留痕由内核的共享 builder 统一组装，
+ * 与 yolo-question 工具同源。
  */
-
 import { Effect, Schema } from "effect"
 
 import * as Tool from "./tool"
 import { Question } from "../question"
-import { QuestionPolicy } from "../testagent/question-policy"
-import { selectAnswer, type QuestionDecision } from "../testagent/question-answerer"
+import * as Core from "../testagent/question-core"
+import type { ModelID, ProviderID } from "@/provider/schema"
 
 const DESCRIPTION = `向流程提问并取得答案。
 
@@ -31,87 +26,24 @@ const Parameters = Schema.Struct({
   questions: Schema.mutable(Schema.Array(Question.Prompt)),
 })
 
-type Metadata = {
-  /** 无人值守标记 —— webview 据此切换渲染路径 */
-  autoAnswered: true
-  decisions: QuestionDecision[]
-}
+/** 与内核同源：autoAnswered 在自动路径恒为 true（交互路径不会走到本 def） */
+type Metadata = Core.Result["metadata"]
 
-function buildTitle(decisions: QuestionDecision[]): string {
-  const total = decisions.length
-  const unanswered = decisions.filter((d) => d.outcome === "unanswered").length
-  if (unanswered === 0) return `Answered ${total} question${total === 1 ? "" : "s"} automatically`
-  return `Answered ${total - unanswered}, left ${unanswered} unanswered`
-}
-
-function buildOutput(decisions: QuestionDecision[]): string {
-  const lines = decisions.map((decision) => {
-    const head =
-      decision.outcome === "answered"
-        ? `"${decision.question}"="${decision.answer ?? ""}"`
-        : `"${decision.question}"=<no basis found>`
-    const detail =
-      decision.outcome === "answered"
-        ? decision.basis
-          ? ` | basis: ${decision.basis}`
-          : ""
-        : ` | reason: ${decision.reason ?? "没有能回答该问题的依据"}`
-    return head + detail
-  })
-  lines.push(
-    "You can continue with these answers. If any answer above rests on an assumption, record it explicitly in the output artifact.",
-  )
-  return ["Questions were answered automatically (no user was available):", ...lines].join("\n")
-}
-
-export const QuestionUnattendedTool = Tool.define(
+export const QuestionUnattendedTool = Tool.define<typeof Parameters, Metadata, Question.Service>(
   "question",
   Effect.gen(function* () {
+    const question = yield* Question.Service
     return {
       description: DESCRIPTION,
       parameters: Parameters,
       execute: (params: Schema.Schema.Type<typeof Parameters>, ctx: Tool.Context<Metadata>) =>
         Effect.gen(function* () {
-          const policy = QuestionPolicy.get(ctx.sessionID)
-          const entries = policy?.entries ?? []
-          const questions = params.questions.map((question) => ({
-            question: question.question,
-            header: question.header,
-            options: question.options?.map((option) => ({
-              label: option.label,
-              description: option.description,
-            })),
-          }))
-
-          const verdicts = yield* Effect.promise(() =>
-            selectAnswer({
-              candidates: entries,
-              questions,
-              model: policy?.answerModel,
-            }),
-          )
-
-          const decisions: QuestionDecision[] = verdicts.map((verdict, index) => {
-            const question = questions[index]
-            const entry = verdict.kind === "selected" ? entries.find((e) => e.id === verdict.entryId) : undefined
-            return {
-              question: question?.question ?? "",
-              header: question?.header,
-              options: question?.options,
-              outcome: verdict.kind === "selected" ? "answered" : "unanswered",
-              answer: entry?.answer,
-              basis: entry?.note,
-              entryId: entry?.id,
-              reason: verdict.reason,
-              candidateCount: entries.length,
-            }
+          const result = yield* Core.resolve(question, {
+            sessionID: ctx.sessionID,
+            questions: params.questions,
+            model: ctx.extra?.model as { providerID?: ProviderID; id?: ModelID } | undefined,
           })
-
-          return {
-            title: buildTitle(decisions),
-            output: buildOutput(decisions),
-            metadata: { autoAnswered: true as const, decisions },
-          }
+          return { title: result.title, output: result.output, metadata: result.metadata }
         }).pipe(Effect.orDie),
     } as Tool.DefWithoutID<typeof Parameters, Metadata>
   }),

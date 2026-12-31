@@ -34,7 +34,7 @@ export const PlanExitTool = Tool.define(
           const instance = yield* InstanceState.context
           const info = yield* session.get(ctx.sessionID)
           const plan = path.relative(instance.worktree, Session.plan(info, instance))
-          const answers = yield* question.ask({
+          const { answers } = yield* question.ask({ // testagent_change - ask 返回值改为 {answers, resolution}，此处只取答案
             sessionID: ctx.sessionID,
             questions: [
               {
