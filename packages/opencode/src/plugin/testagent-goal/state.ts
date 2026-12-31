@@ -1,7 +1,14 @@
+import { randomUUID } from "node:crypto"
 import { readFileSync } from "node:fs"
-import { mkdir, readFile, rename, writeFile } from "node:fs/promises"
+import { readFile, rename, rm, writeFile } from "node:fs/promises"
 import { homedir } from "node:os"
-import { dirname, join } from "node:path"
+import { basename, dirname, join, resolve } from "node:path"
+import { setTimeout as sleep } from "node:timers/promises"
+import { Flock } from "@opencode-ai/core/util/flock"
+import { Log } from "@opencode-ai/core/util/log"
+
+const log = Log.create({ service: "testagent-goal" })
+const decoder = new TextDecoder("utf-8", { fatal: true })
 
 export type GoalStatus = "active" | "paused" | "budgetLimited" | "complete" | "unmet"
 export type MutableGoalStatus = "active" | "paused"
@@ -61,7 +68,9 @@ function isMissingStateFile(error: unknown) {
 }
 
 function isGoalStatus(value: unknown): value is GoalStatus {
-  return value === "active" || value === "paused" || value === "budgetLimited" || value === "complete" || value === "unmet"
+  return (
+    value === "active" || value === "paused" || value === "budgetLimited" || value === "complete" || value === "unmet"
+  )
 }
 
 function numberOr(value: unknown, fallback: number) {
@@ -102,10 +111,10 @@ function decodeGoal(sessionID: string, value: unknown): Goal | undefined {
   }
 }
 
-function decodeState(value: unknown): State {
-  if (!value || typeof value !== "object") return emptyState()
+function decodeState(value: unknown): State | undefined {
+  if (!value || typeof value !== "object") return
   const input = value as Record<string, unknown>
-  if (!input.goals || typeof input.goals !== "object") return emptyState()
+  if (!input.goals || typeof input.goals !== "object" || Array.isArray(input.goals)) return
   return {
     version: 1,
     goals: Object.fromEntries(
@@ -117,30 +126,63 @@ function decodeState(value: unknown): State {
   }
 }
 
-async function readState(): Promise<State> {
+function parse(bytes: Buffer) {
   try {
-    return decodeState(JSON.parse(await readFile(statePath(), "utf8")) as unknown)
-  } catch (error) {
-    if (isMissingStateFile(error)) return emptyState()
-    throw error
+    return decodeState(JSON.parse(decoder.decode(bytes)))
+  } catch (err) {
+    // JSON errors can contain private goal text. Keep the original bytes for recovery.
+    if (err instanceof SyntaxError || err instanceof TypeError) return
+    throw err
   }
+}
+
+async function readState(file: string): Promise<{ state: State; corrupt?: Buffer }> {
+  const bytes = await readFile(file).catch((err) => {
+    if (isMissingStateFile(err)) return
+    throw err
+  })
+  if (!bytes) return { state: emptyState() }
+  const state = parse(bytes)
+  if (state) return { state }
+  log.warn("Ignoring unreadable goal state", { file, size: bytes.length })
+  return { state: emptyState(), corrupt: bytes }
 }
 
 function readStateSync(): State {
   try {
-    return decodeState(JSON.parse(readFileSync(statePath(), "utf8")) as unknown)
+    return parse(readFileSync(statePath())) ?? emptyState()
   } catch (error) {
     if (isMissingStateFile(error)) return emptyState()
     throw error
   }
 }
 
-async function writeState(state: State) {
-  const file = statePath()
-  await mkdir(dirname(file), { recursive: true })
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
-  await writeFile(tmp, JSON.stringify(state, null, 2) + "\n")
-  await rename(tmp, file)
+async function replace(tmp: string, file: string, attempt = 0): Promise<void> {
+  try {
+    await rename(tmp, file)
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code
+    if (process.platform !== "win32" || attempt >= 4 || !["EBUSY", "EPERM", "EACCES"].includes(code ?? "")) throw err
+    await sleep(10 * 2 ** attempt)
+    return replace(tmp, file, attempt + 1)
+  }
+}
+
+async function writeState(file: string, json: string, corrupt?: Buffer) {
+  const opts = { flag: "wx", mode: 0o600, flush: true }
+  const tmp = `${file}.${randomUUID()}.tmp`
+  try {
+    await writeFile(tmp, json + "\n", opts)
+    if (corrupt) {
+      const backup = `${file}.corrupt-${Date.now()}-${randomUUID()}`
+      await writeFile(backup, corrupt, opts)
+      log.warn("Preserved corrupt goal state", { file, backup })
+    }
+    await replace(tmp, file)
+  } catch (err) {
+    await rm(tmp, { force: true }).catch((error) => log.warn("Failed to remove temporary goal state", { tmp, error }))
+    throw err
+  }
 }
 
 let mutationQueue: Promise<void> = Promise.resolve()
@@ -155,10 +197,20 @@ function enqueueMutation<T>(operation: () => Promise<T>) {
 }
 
 async function mutate<T>(fn: (state: State) => T | Promise<T>) {
+  const file = resolve(statePath())
   return enqueueMutation(async () => {
-    const state = await readState()
-    const result = await fn(state)
-    await writeState(state)
+    // All windows sharing the state directory must serialize the entire read-modify-write.
+    await using _ = await Flock.acquire(`goal:${basename(file).toLowerCase()}`, {
+      dir: dirname(file),
+      timeoutMs: 2000,
+      baseDelayMs: 10,
+      maxDelayMs: 100,
+    })
+    const data = await readState(file)
+    const before = JSON.stringify(data.state, null, 2)
+    const result = await fn(data.state)
+    const after = JSON.stringify(data.state, null, 2)
+    if (after !== before) await writeState(file, after, data.corrupt)
     return result
   })
 }
@@ -213,8 +265,8 @@ export function snapshot(goal: Goal): GoalSnapshot {
 }
 
 export async function getGoal(sessionID: string) {
-  const state = await readState()
-  const goal = state.goals[sessionID]
+  const data = await readState(statePath())
+  const goal = data.state.goals[sessionID]
   return goal ? snapshot(goal) : null
 }
 
